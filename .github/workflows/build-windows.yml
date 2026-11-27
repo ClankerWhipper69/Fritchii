@@ -1,0 +1,222 @@
+# Windows x86_64 build only (release-binaries.yml's windows-x86_64 job, for the targets v6.5 has),
+# for testing the AMD frame pacing change (branch amd-present-wait2) before it is proposed. The binary is uploaded as a workflow artifact; no release is
+# published.
+name: build-windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - amd-pacing-test
+    paths:
+      - "src/**"
+      - "!src/tests/**"
+      - "CMakeLists.txt"
+      - "CMakeModules/**"
+      - "externals/**"
+      - "dist/**"
+      - "tools/**"
+      - ".patch/**"
+      - "cpmfile.json"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: windows-x86_64 binary
+    # The official v6.5 Windows binary is clang-cl against the VS 2026 toolset (MSVC 19.50,
+    # forward-slash source paths in its log); an MSVC cl build of the same source aborted at boot.
+    runs-on: windows-2025-vs2026
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 3G
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      # The official binary's _MSC_VER is 1950 (the MSVC 14.50 toolset); the runner ships 14.44 and
+      # 14.52, so add 14.50 to its Visual Studio.
+      - name: Install the MSVC 14.50 toolset
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -property installationPath
+          $p = Start-Process -Wait -PassThru -FilePath "$installer\setup.exe" -ArgumentList @(
+            'modify', '--installPath', "`"$vs`"",
+            '--add', 'Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64',
+            '--quiet', '--norestart', '--nocache')
+          Write-Host "Visual Studio installer exit code: $($p.ExitCode)"
+          Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | ForEach-Object { $_.Name }
+          if (-not (Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Filter '14.50.*')) {
+            throw "MSVC 14.50 toolset did not install"
+          }
+
+      # The official binary's _MSC_VER is 1950: the 14.50 toolset.
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          toolset: "14.50"
+
+      # Match the official v6.5 binary: clang-cl with the MSVC 14.50 toolset (its log reports
+      # "MSVC Compiler: 1950" with forward-slash source paths). Visual Studio shipped LLVM 20 with
+      # 14.50; the runner's bundled clang-cl is 22, which rejects v6.5's source under its
+      # -Werror flags (unused-lambda-capture), so v6.5 was built with an older clang. Stop within
+      # minutes if the toolchain differs.
+      - name: Install clang-cl 20.1.8
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'LLVM-20.1.8-win64.exe'
+          Invoke-WebRequest -OutFile $exe https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-win64.exe
+          $p = Start-Process -Wait -PassThru -FilePath $exe -ArgumentList '/S', '/D=C:\LLVM20'
+          Write-Host "LLVM installer exit code: $($p.ExitCode)"
+
+      - name: Check the toolchain
+        shell: pwsh
+        run: |
+          $clang = 'C:\LLVM20\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { throw "clang-cl 20 not found at $clang" }
+          $version = (& $clang --version) | Out-String
+          Write-Host $version
+          if ($version -notmatch 'clang version 20\.') { throw "Toolchain mismatch: not clang 20" }
+          $probe = Join-Path $env:RUNNER_TEMP 'msc_ver.cpp'
+          'MSC_VER_IS _MSC_VER' | Out-File -Encoding ascii $probe
+          $out = (& $clang /nologo /EP $probe) | Out-String
+          if ($out -notmatch 'MSC_VER_IS\s+(\d+)') { throw "Could not read _MSC_VER: $out" }
+          $msc = $Matches[1]
+          Write-Host "_MSC_VER seen by clang-cl: $msc"
+          if ($msc -ne '1950') { throw "Toolchain mismatch: _MSC_VER $msc, the official build has 1950" }
+          'C:\LLVM20\bin' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Install Qt on Windows
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtcharts
+          cache: true
+
+      - name: Install sccache on Windows
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'sccache.zip'
+          Invoke-WebRequest -OutFile $zip https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-pc-windows-msvc.zip
+          Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'sccache')
+          $bin = (Get-ChildItem -Recurse -Filter sccache.exe (Join-Path $env:RUNNER_TEMP 'sccache')).DirectoryName
+          $bin | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Install Vulkan SDK on Windows
+        shell: pwsh
+        run: ./tools/windows/install-vulkan-sdk.ps1
+
+      - name: Verify Vulkan tools on Windows
+        shell: pwsh
+        run: glslangValidator --version
+
+      - name: Restore CPM downloads
+        id: cpm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/cpm
+          key: cpm-windows-x86_64-v2-${{ hashFiles('cpmfile.json', 'CMakeLists.txt', 'CMakeModules/CPM*.cmake', 'externals/**/CMakeLists.txt', 'src/**/CMakeLists.txt') }}
+          restore-keys: |
+            cpm-windows-x86_64-v2-
+            cpm-${{ runner.os }}-
+
+      - name: Restore compiler objects
+        id: compiler-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .sccache
+          key: objects-windows-x86_64-clangcl20-v4-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            objects-windows-x86_64-clangcl20-v4-${{ github.sha }}-
+            objects-windows-x86_64-clangcl20-v4-
+
+      # ENABLE_WERROR=OFF: v6.5's own source fails its -Werror flags under clang-cl 20 and 22
+      # (unused-lambda-capture), so the official binary was configured without them. Warnings
+      # do not change the generated code.
+      # Same configuration as upstream's Windows release (the update checker stays on, as in every
+      # upstream build; decline any update offer, which would replace this build).
+      - name: Configure Windows
+        shell: bash
+        run: >-
+          cmake -S . -B build/release -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=C:/LLVM20/bin/clang-cl.exe
+          -DCMAKE_CXX_COMPILER=C:/LLVM20/bin/clang-cl.exe
+          -DBUILD_TESTING=OFF
+          -DYUZU_TESTS=OFF
+          -DYUZU_USE_BUNDLED_QT=OFF
+          -DYUZU_USE_BUNDLED_SDL3=ON
+          -DENABLE_UPDATE_CHECKER=ON
+          -DENABLE_WERROR=OFF
+          -DLICHII_BUILD_TAG=amd-pacing-${{ github.run_number }}
+          -DLICHII_BUILD_PLATFORM=windows-x86_64
+          -DUSE_DISCORD_PRESENCE=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Save CPM downloads
+        if: steps.cpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/cpm
+          key: ${{ steps.cpm-cache.outputs.cache-primary-key }}
+
+      # The shader sources are v6.5's, unchanged; v6.5's own stamp is missing from
+      # Nx2ShaderStamp.cmake's KnownStamps list, so the check would stop the build.
+      - name: Build
+        shell: bash
+        env:
+          FRITCHII_SHADER_STAMP_ANY: "1"
+        run: |
+          sccache --zero-stats
+          cmake --build build/release --target yuzu --parallel
+          sccache --show-stats
+
+      - name: Stop sccache on Windows
+        if: always() && steps.compiler-cache.outcome == 'success'
+        shell: pwsh
+        run: sccache --stop-server
+
+      - name: Save compiler objects
+        if: always() && steps.compiler-cache.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: .sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      - name: Package Windows binary
+        shell: pwsh
+        run: |
+          foreach ($exe in 'fritchii.exe', 'lichii.exe') {
+            if (-not (Test-Path "build/release/bin/$exe")) {
+              throw "build/release/bin/$exe was not produced"
+            }
+          }
+          windeployqt --release --no-translations build/release/bin/fritchii.exe
+          # dist/nx2_switches.txt is a developer test file (EDEN_NX2_SPLIT=2,
+          # EDEN_NX2_FENCE_BATCH=1); the official v6.5 download runs without it, and with it the
+          # game aborted at boot. Ship the build the way the official one runs.
+          Remove-Item -ErrorAction SilentlyContinue build/release/bin/nx2_switches.txt
+          # Portable mode: an empty "user" folder next to the exe keeps this build's config,
+          # shader cache and saves apart from the official install's %APPDATA%\fritchii.
+          New-Item -ItemType Directory -Force build/release/bin/user | Out-Null
+          "This build keeps its data in this folder, apart from the official Fritchii." |
+            Out-File -Encoding utf8 build/release/bin/user/README.txt
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: fritchii-amd-pacing-windows-x86_64-${{ github.run_number }}
+          path: build/release/bin/
+          if-no-files-found: error
+          retention-days: 14
