@@ -78,8 +78,8 @@ private:
     /// Returns whether it was held.
     bool PaceFrame(Frame* frame, std::stop_token token);
 
-    /// FRITCHII_VRR_CADENCE: releases frames at the game's own frame interval, evenly spaced,
-    /// with no display feedback (see the constructor). Returns whether the frame was held.
+    /// FRITCHII_VRR_CADENCE: spaces frames by the game's rate or its recent pace, with no
+    /// display feedback (see the constructor). Returns whether the frame was held.
     bool CadenceFrame(Frame* frame);
 
     /// Without present wait (no pacing): still reads the display's refresh rate now and then,
@@ -139,17 +139,17 @@ private:
     };
     bool present_wait_enabled{};
     bool present_wait2{}; ///< The pacer waits with vkWaitForPresent2KHR (VK_KHR_present_wait2)
-    /// FRITCHII_VRR_CADENCE: frames released at even intervals of the game's frame time, the
-    /// rhythm a variable refresh display then follows; replaces the present-wait pacer.
+    /// FRITCHII_VRR_CADENCE: frames spaced evenly at the game's rate, or held to its recent pace
+    /// when uncapped or below its rate (only frames clearly early); replaces the present-wait
+    /// pacer.
     bool cadence_enabled{};
     struct Cadence {
         std::optional<std::chrono::steady_clock::time_point> last_release;
         std::optional<std::chrono::steady_clock::time_point> last_arrival;
-        double interval_ns{};  ///< The game's measured frame interval (moving average)
-        double nominal_ns{};   ///< The interval the game asks for, when interval_ns was set
+        double interval_ns{}; ///< The game's pace: its frame arrivals' gap, moving average
         // Reported every 10 s.
         std::chrono::steady_clock::time_point report_start{};
-        u32 frames{}, held{}, late{}, reanchored{}, unpaced{};
+        u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{};
         double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{};
     } cadence;
     HostPacer pacer;

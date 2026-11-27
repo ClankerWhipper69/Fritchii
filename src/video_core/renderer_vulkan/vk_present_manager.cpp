@@ -202,8 +202,8 @@ PresentManager::PresentManager(const vk::Instance& instance_,
             present_wait_enabled = false;
         }
         LOG_INFO(Render_Vulkan,
-                 "Frame cadence (FRITCHII_VRR_CADENCE): {} ({}); frames are released at even "
-                 "intervals of the game's frame time",
+                 "Frame cadence (FRITCHII_VRR_CADENCE): {} ({}); frames are spaced evenly at "
+                 "the game's rate, or follow its pace when uncapped or below its rate",
                  cadence_enabled ? "on" : "off",
                  value != nullptr ? "set"
                  : device.IsKhrPresentWaitSupported()
@@ -592,14 +592,19 @@ bool PresentManager::PaceFrame(Frame* frame, std::stop_token token) {
 
 bool PresentManager::CadenceFrame(Frame* frame) {
     using Clock = std::chrono::steady_clock;
+    using Ns = std::chrono::nanoseconds;
     deferred_hold.reset();
     NoteDisplayRefresh();
     auto& c = cadence;
-    // The interval the game asks for (16.67 ms at 60 FPS, 33.33 at 30). Unknown, unpaced (an
-    // uncapped high refresh rate) or out of range: no hold, and the schedule starts over.
+    // The interval the game asks for (16.67 ms at 60 FPS, 33.33 at 30); 0 when it asks for none
+    // (an uncapped high refresh rate, or no speed limit).
     const long long guest_ns =
         VideoCommon::Nx2Perf::g_guest_frame_interval_ns.load(std::memory_order_relaxed);
     const bool unpaced = VideoCommon::Nx2Perf::g_guest_unpaced.load(std::memory_order_relaxed);
+    const double nominal =
+        !unpaced && guest_ns >= 4'000'000 && guest_ns <= 100'000'000
+            ? static_cast<double>(guest_ns)
+            : 0.0;
     const auto arrival = frame->queued_at;
     const auto report = [&](Clock::time_point now) {
         if (c.report_start == Clock::time_point{}) {
@@ -609,69 +614,74 @@ bool PresentManager::CadenceFrame(Frame* frame) {
             return;
         }
         LOG_INFO(Render_Vulkan,
-                 "Frame cadence: {} frames, interval {:.3f} ms (game asks {:.3f}); held {} "
-                 "(mean {:.2f} ms, max {:.2f}), late {} (mean {:.2f} ms), started over {}, "
-                 "unpaced {}",
-                 c.frames, c.interval_ns / 1e6, static_cast<double>(guest_ns) / 1e6, c.held,
+                 "Frame cadence: {} frames ({} at the game's rate, {} following its pace), pace "
+                 "{:.3f} ms (game asks {:.3f}); held {} (mean {:.2f} ms, max {:.2f}), late {} "
+                 "(mean {:.2f} ms), started over {}",
+                 c.frames, c.fixed, c.adaptive, c.interval_ns / 1e6, nominal / 1e6, c.held,
                  c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.late,
-                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.unpaced);
+                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored);
         c.report_start = now;
-        c.frames = c.held = c.late = c.reanchored = c.unpaced = 0;
+        c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = 0;
         c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = 0.0;
     };
     ++c.frames;
-    if (guest_ns < 4'000'000 || guest_ns > 100'000'000 || unpaced) {
-        ++c.unpaced;
-        c.last_release.reset();
-        c.last_arrival.reset();
-        c.interval_ns = 0.0;
-        report(Clock::now());
-        return false;
-    }
-    const double nominal = static_cast<double>(guest_ns);
-    // The interval frames are released at: the game's measured rate, a moving average of when
-    // its frames arrive (about 32 frames), within 3% of what it asks for. Releasing at exactly
-    // the asked rate would drift against a game running a hair slower or faster: frames would
-    // back up (input lag) or arrive late every time.
-    if (c.interval_ns == 0.0 || std::abs(c.nominal_ns - nominal) > nominal * 0.01) {
-        c.interval_ns = nominal;
-        c.nominal_ns = nominal;
-        c.last_release.reset();
-    } else if (c.last_arrival) {
+    // The game's pace: a moving average of the gaps between frame arrivals (about 16 frames).
+    // A gap over 4 times the pace (a load, a pause) starts it over.
+    if (c.last_arrival) {
         const double gap = static_cast<double>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(arrival - *c.last_arrival)
-                .count());
-        if (gap > nominal * 0.5 && gap < nominal * 1.5) {
-            c.interval_ns += (gap - c.interval_ns) / 32.0;
+            std::chrono::duration_cast<Ns>(arrival - *c.last_arrival).count());
+        if (c.interval_ns == 0.0) {
+            c.interval_ns = gap > 0.0 ? gap : 0.0;
+        } else if (gap > c.interval_ns * 4.0 || gap > 250'000'000.0) {
+            c.interval_ns = 0.0;
+            c.last_release.reset();
+        } else if (gap > 0.0) {
+            c.interval_ns += (gap - c.interval_ns) / 16.0;
         }
     }
     c.last_arrival = arrival;
-    const double interval = std::clamp(c.interval_ns, nominal * 0.97, nominal * 1.03);
+    // Two ways to space frames:
+    //   at the game's rate: it asks for a rate and keeps up with it (within 5%): exactly even,
+    //     at its measured rate (within 3% of the asked one, so the schedule does not drift);
+    //   following its pace: no asked rate (uncapped), or it runs slower than it asks (drops):
+    //     only frames clearly early (over 10%) against the recent pace are held to it. The
+    //     short-long frames that make the jitter go, the frame rate is never capped, and a frame
+    //     on time or late is presented at once.
+    const bool keeps_up = nominal > 0.0 && c.interval_ns > 0.0 && c.interval_ns < nominal * 1.05;
+    double spacing = 0.0;
+    if (keeps_up) {
+        ++c.fixed;
+        spacing = std::clamp(c.interval_ns, nominal * 0.97, nominal * 1.03);
+    } else if (c.interval_ns > 0.0) {
+        ++c.adaptive;
+        spacing = (std::max)(c.interval_ns * 0.9, 2'000'000.0);
+    }
     // Release when the GPU has rendered the frame, so the hold lines up the presents.
     if (frame->render_tick != 0) {
         Common::Nx2Timeline::Span span{"present: wait for frame render"};
         scheduler.GetMasterSemaphore().Wait(frame->render_tick);
     }
     const auto now = Clock::now();
-    if (!c.last_release) {
+    if (spacing == 0.0 || !c.last_release) {
         c.last_release = now;
         report(now);
         return false;
     }
-    const auto slot =
-        *c.last_release + std::chrono::nanoseconds{static_cast<s64>(interval)};
+    const auto slot = *c.last_release + Ns{static_cast<s64>(spacing)};
     if (slot <= now) {
-        // Late: present at once. Over half a frame late (a hitch) starts the schedule over from
-        // here; a little late keeps the slot, so the next frame is not pushed back with it.
-        const double late_ms =
-            std::chrono::duration<double, std::milli>(now - slot).count();
+        // Late: presented at once. At the game's rate a frame a little late keeps the schedule
+        // (the next one is not pushed back with it); over half a frame late, or when following
+        // the pace, the schedule counts from here.
+        const double late_ms = std::chrono::duration<double, std::milli>(now - slot).count();
         ++c.late;
         c.late_sum_ms += late_ms;
-        if (late_ms > interval / 2e6) {
-            ++c.reanchored;
-            c.last_release = now;
-        } else {
+        if (keeps_up && late_ms <= spacing / 2e6) {
             c.last_release = slot;
+        } else {
+            if (keeps_up) {
+                ++c.reanchored;
+            }
+            c.last_release = now;
         }
         report(now);
         return false;
