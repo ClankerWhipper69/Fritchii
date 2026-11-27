@@ -149,8 +149,13 @@ private:
         double interval_ns{}; ///< The game's pace: its frame arrivals' gap, moving average
         // Reported every 10 s.
         std::chrono::steady_clock::time_point report_start{};
-        u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{};
-        double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{};
+        u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{}, behind{}, capped{};
+        double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{}, trimmed_ms{};
+        // At the game's rate, the smallest hold over about a second: a schedule that holds
+        // every frame longer than it needs is moved earlier by the extra (less delay).
+        double window_min_hold_ms{};
+        u32 window_frames{};
+        bool window_behind{};
     } cadence;
     HostPacer pacer;
     /// FRITCHII_PACE_FIX 2: PaceFrame's hold, taken in CopyToSwapchainImpl before the present.

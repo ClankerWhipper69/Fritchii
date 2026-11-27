@@ -615,18 +615,21 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         }
         LOG_INFO(Render_Vulkan,
                  "Frame cadence: {} frames ({} at the game's rate, {} following its pace), pace "
-                 "{:.3f} ms (game asks {:.3f}); held {} (mean {:.2f} ms, max {:.2f}), late {} "
-                 "(mean {:.2f} ms), started over {}",
+                 "{:.3f} ms (game asks {:.3f}); held {} (mean {:.2f} ms, max {:.2f}, {} cut to the "
+                 "limit), late {} (mean {:.2f} ms), started over {}, behind {}, moved earlier "
+                 "{:.2f} ms",
                  c.frames, c.fixed, c.adaptive, c.interval_ns / 1e6, nominal / 1e6, c.held,
-                 c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.late,
-                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored);
+                 c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.capped, c.late,
+                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.behind, c.trimmed_ms);
         c.report_start = now;
-        c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = 0;
-        c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = 0.0;
+        c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = c.behind = c.capped = 0;
+        c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = c.trimmed_ms = 0.0;
     };
     ++c.frames;
     // The game's pace: a moving average of the gaps between frame arrivals (about 16 frames).
-    // A gap over 4 times the pace (a load, a pause) starts it over.
+    // A gap over 4 times the pace (a load, a pause) starts it over. Arrivals are when the
+    // renderer queues a frame, so the holds below do not slow them down as long as no frames
+    // pile up behind a hold (see "behind").
     if (c.last_arrival) {
         const double gap = static_cast<double>(
             std::chrono::duration_cast<Ns>(arrival - *c.last_arrival).count());
@@ -641,20 +644,34 @@ bool PresentManager::CadenceFrame(Frame* frame) {
     }
     c.last_arrival = arrival;
     // Two ways to space frames:
-    //   at the game's rate: it asks for a rate and keeps up with it (within 5%): exactly even,
-    //     at its measured rate (within 3% of the asked one, so the schedule does not drift);
+    //   at the game's rate: it asks for a rate and keeps up with it (within 5%): exactly the
+    //     asked interval, so the frame rate is the game's (60.0, not 59) and nothing drifts;
     //   following its pace: no asked rate (uncapped), or it runs slower than it asks (drops):
-    //     only frames clearly early (over 10%) against the recent pace are held to it. The
-    //     short-long frames that make the jitter go, the frame rate is never capped, and a frame
-    //     on time or late is presented at once.
+    //     only frames clearly early (over 10%) against the recent pace are held, by at most
+    //     6 ms. The short-long frames that make the jitter go, the frame rate is never capped,
+    //     and a frame on time or late is presented at once.
     const bool keeps_up = nominal > 0.0 && c.interval_ns > 0.0 && c.interval_ns < nominal * 1.05;
     double spacing = 0.0;
     if (keeps_up) {
         ++c.fixed;
-        spacing = std::clamp(c.interval_ns, nominal * 0.97, nominal * 1.03);
+        spacing = nominal;
     } else if (c.interval_ns > 0.0) {
         ++c.adaptive;
         spacing = (std::max)(c.interval_ns * 0.9, 2'000'000.0);
+    }
+    // Behind: another frame already waits behind this one (after a hitch the game sends the
+    // frames it owes close together). Holding this one a full interval would keep every later
+    // frame a frame late for good, and enough of them stop the renderer, which slows the
+    // arrivals the pace is measured from. Half the interval catches up in a few frames.
+    bool behind = false;
+    {
+        std::scoped_lock ql{queue_mutex};
+        behind = present_queue.size() >= 2;
+    }
+    if (behind) {
+        ++c.behind;
+        c.window_behind = true;
+        spacing *= 0.5;
     }
     // Release when the GPU has rendered the frame, so the hold lines up the presents.
     if (frame->render_tick != 0) {
@@ -667,7 +684,7 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         report(now);
         return false;
     }
-    const auto slot = *c.last_release + Ns{static_cast<s64>(spacing)};
+    auto slot = *c.last_release + Ns{static_cast<s64>(spacing)};
     if (slot <= now) {
         // Late: presented at once. At the game's rate a frame a little late keeps the schedule
         // (the next one is not pushed back with it); over half a frame late, or when following
@@ -683,13 +700,40 @@ bool PresentManager::CadenceFrame(Frame* frame) {
             }
             c.last_release = now;
         }
+        c.window_behind = true; // a late frame: this second's schedule is not too late
         report(now);
         return false;
+    }
+    if (!keeps_up) {
+        // Following the pace: a hold only evens out jitter, so it never grows past 6 ms.
+        const auto limit = now + std::chrono::milliseconds{6};
+        if (slot > limit) {
+            slot = limit;
+            ++c.capped;
+        }
     }
     const double hold_ms = std::chrono::duration<double, std::milli>(slot - now).count();
     ++c.held;
     c.hold_sum_ms += hold_ms;
     c.hold_max_ms = (std::max)(c.hold_max_ms, hold_ms);
+    if (keeps_up) {
+        // Every frame of the last second held over 2 ms, none behind: the schedule sits later
+        // than the frames need. Moved earlier so the shortest hold is about 1 ms.
+        c.window_min_hold_ms =
+            c.window_frames == 0 ? hold_ms : (std::min)(c.window_min_hold_ms, hold_ms);
+        if (++c.window_frames >= 60) {
+            if (!c.window_behind && c.window_min_hold_ms > 2.0) {
+                const double trim_ms = c.window_min_hold_ms - 1.0;
+                slot -= Ns{static_cast<s64>(trim_ms * 1e6)};
+                c.trimmed_ms += trim_ms;
+            }
+            c.window_frames = 0;
+            c.window_behind = false;
+        }
+    } else {
+        c.window_frames = 0;
+        c.window_behind = false;
+    }
     report(now);
     // Held in CopyToSwapchainImpl after the copy is submitted (as FRITCHII_PACE_FIX 2), so the
     // present itself is what lands on the slot; that sets last_release.
