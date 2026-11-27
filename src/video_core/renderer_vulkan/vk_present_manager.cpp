@@ -663,8 +663,9 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         ++c.fixed;
         spacing = nominal + c.rate_adjust_ns;
         // How long after the frame is ready the schedule aims to present it: room for the
-        // usual few milliseconds of variation, 2 ms at 60 FPS, 4 ms at 30.
-        margin = std::clamp(nominal * 0.12, 1'500'000.0, 4'000'000.0);
+        // usual few milliseconds of variation, 3 ms at 60 FPS, 4 ms at 30 (at 2 ms, 10-15% of
+        // the frames at 60 were still a little late; at 30, 4 ms left 2-5%).
+        margin = std::clamp(nominal * 0.18, 1'500'000.0, 4'000'000.0);
     } else if (c.interval_ns > 0.0) {
         ++c.adaptive;
         spacing = (std::max)(c.interval_ns * 0.98, 2'000'000.0);
