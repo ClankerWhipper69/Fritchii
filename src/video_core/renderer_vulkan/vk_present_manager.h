@@ -151,12 +151,12 @@ private:
         std::chrono::steady_clock::time_point report_start{};
         u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{}, behind{}, capped{},
             not_waited{};
-        double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{}, trimmed_ms{};
-        // At the game's rate, the smallest hold over about a second: a schedule that holds
-        // every frame longer than it needs is moved earlier by the extra (less delay).
-        double window_min_hold_ms{};
-        u32 window_frames{};
-        bool window_behind{};
+        double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{};
+        // At the game's rate: the schedule's correction of the asked interval (the game's real
+        // average differs a little: 33.4 ms against 33.33 at 30 FPS), and the rate it was made
+        // for (a new rate starts it over).
+        double rate_adjust_ns{};
+        double rate_nominal_ns{};
     } cadence;
     HostPacer pacer;
     /// FRITCHII_PACE_FIX 2: PaceFrame's hold, taken in CopyToSwapchainImpl before the present.

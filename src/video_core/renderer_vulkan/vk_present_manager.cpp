@@ -596,8 +596,8 @@ bool PresentManager::CadenceFrame(Frame* frame) {
     deferred_hold.reset();
     NoteDisplayRefresh();
     auto& c = cadence;
-    // The interval the game asks for (16.67 ms at 60 FPS, 33.33 at 30); 0 when it asks for none
-    // (an uncapped high refresh rate, or no speed limit).
+    // The interval the game asks for (16.67 ms at 60 FPS, 33.33 at 30, 4.17 for a 240 Hz high
+    // refresh cap); 0 when it asks for none (Unlimited, or no speed limit).
     const long long guest_ns =
         VideoCommon::Nx2Perf::g_guest_frame_interval_ns.load(std::memory_order_relaxed);
     const bool unpaced = VideoCommon::Nx2Perf::g_guest_unpaced.load(std::memory_order_relaxed);
@@ -615,17 +615,17 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         }
         LOG_INFO(Render_Vulkan,
                  "Frame cadence: {} frames ({} at the game's rate, {} following its pace), pace "
-                 "{:.3f} ms (game asks {:.3f}); held {} (mean {:.2f} ms, max {:.2f}, {} cut to the "
-                 "limit), late {} (mean {:.2f} ms), started over {}, behind {}, moved earlier "
-                 "{:.2f} ms, due without a render wait {}",
-                 c.frames, c.fixed, c.adaptive, c.interval_ns / 1e6, nominal / 1e6, c.held,
-                 c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.capped, c.late,
-                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.behind, c.trimmed_ms,
-                 c.not_waited);
+                 "{:.3f} ms (game asks {:.3f}, schedule {:+.3f}); held {} (mean {:.2f} ms, max "
+                 "{:.2f}, {} cut to the limit), late {} (mean {:.2f} ms), started over {}, behind "
+                 "{}, due without a render wait {}",
+                 c.frames, c.fixed, c.adaptive, c.interval_ns / 1e6, nominal / 1e6,
+                 c.rate_adjust_ns / 1e6, c.held, c.held ? c.hold_sum_ms / c.held : 0.0,
+                 c.hold_max_ms, c.capped, c.late, c.late ? c.late_sum_ms / c.late : 0.0,
+                 c.reanchored, c.behind, c.not_waited);
         c.report_start = now;
         c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = c.behind = c.capped =
             c.not_waited = 0;
-        c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = c.trimmed_ms = 0.0;
+        c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = 0.0;
     };
     ++c.frames;
     // The game's pace: a moving average of the gaps between frame arrivals (about 16 frames).
@@ -645,21 +645,29 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         }
     }
     c.last_arrival = arrival;
+    if (nominal != c.rate_nominal_ns) {
+        c.rate_nominal_ns = nominal;
+        c.rate_adjust_ns = 0.0;
+    }
     // Two ways to space frames:
-    //   at the game's rate: it asks for a rate and keeps up with it (within 5%): exactly the
-    //     asked interval, so the frame rate is the game's (60.0, not 59) and nothing drifts;
-    //   following its pace: no asked rate (uncapped), or it runs slower than it asks (drops):
-    //     only frames clearly early (over 10%) against the recent pace are held, by at most
-    //     6 ms. The short-long frames that make the jitter go, the frame rate is never capped,
-    //     and a frame on time or late is presented at once.
+    //   at the game's rate: it asks for a rate and keeps up with it (within 5%): the asked
+    //     interval, which the schedule corrects to the game's real average (within 2%) and
+    //     keeps a little after the frames are ready, so they are rarely late (below);
+    //   following its pace: no asked rate it keeps up with (uncapped, or drops): frames ready
+    //     sooner than the recent pace are held to it, by at most 6 ms, so the frame rate is
+    //     never capped, and a frame on time or late is presented at once.
     const bool keeps_up = nominal > 0.0 && c.interval_ns > 0.0 && c.interval_ns < nominal * 1.05;
     double spacing = 0.0;
+    double margin = 0.0;
     if (keeps_up) {
         ++c.fixed;
-        spacing = nominal;
+        spacing = nominal + c.rate_adjust_ns;
+        // How long after the frame is ready the schedule aims to present it: room for the
+        // usual few milliseconds of variation, 2 ms at 60 FPS, 4 ms at 30.
+        margin = std::clamp(nominal * 0.12, 1'500'000.0, 4'000'000.0);
     } else if (c.interval_ns > 0.0) {
         ++c.adaptive;
-        spacing = (std::max)(c.interval_ns * 0.9, 2'000'000.0);
+        spacing = (std::max)(c.interval_ns * 0.98, 2'000'000.0);
     }
     // Behind: another frame already waits behind this one (after a hitch the game sends the
     // frames it owes close together). Holding this one a full interval would keep every later
@@ -672,14 +680,12 @@ bool PresentManager::CadenceFrame(Frame* frame) {
     }
     if (behind) {
         ++c.behind;
-        c.window_behind = true;
         spacing *= 0.5;
     }
     // Release when the GPU has rendered the frame, so the hold lines up the presents. Following
     // the pace, a frame already due is not waited for: it is presented at once anyway, and
     // waiting here for the GPU to finish it would put its copy to the screen behind the next
-    // frame's GPU work (with the GPU as the limit, uncapped, that costs frames).
-    // FRITCHII_CADENCE_RENDER_WAIT=1 always waits (as the first test builds did).
+    // frame's GPU work. FRITCHII_CADENCE_RENDER_WAIT=1 always waits.
     static const bool render_wait_always = [] {
         const char* const value = std::getenv("FRITCHII_CADENCE_RENDER_WAIT");
         return value != nullptr && value[0] == '1';
@@ -701,6 +707,16 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         return false;
     }
     auto slot = *c.last_release + Ns{static_cast<s64>(spacing)};
+    if (keeps_up && !behind) {
+        // The schedule follows the frames: each frame moves it a tenth of the way to "ready
+        // plus the margin", and a lasting difference (the game's real rate) corrects the
+        // interval. Late frames move it later, frames held long move it earlier (less delay).
+        const double error =
+            static_cast<double>(std::chrono::duration_cast<Ns>(slot - now).count()) - margin;
+        slot -= Ns{static_cast<s64>(error * 0.1)};
+        c.rate_adjust_ns =
+            std::clamp(c.rate_adjust_ns - error * 0.01, -nominal * 0.02, nominal * 0.02);
+    }
     if (slot <= now) {
         // Late: presented at once. At the game's rate a frame a little late keeps the schedule
         // (the next one is not pushed back with it); over half a frame late, or when following
@@ -716,7 +732,6 @@ bool PresentManager::CadenceFrame(Frame* frame) {
             }
             c.last_release = now;
         }
-        c.window_behind = true; // a late frame: this second's schedule is not too late
         report(now);
         return false;
     }
@@ -732,24 +747,6 @@ bool PresentManager::CadenceFrame(Frame* frame) {
     ++c.held;
     c.hold_sum_ms += hold_ms;
     c.hold_max_ms = (std::max)(c.hold_max_ms, hold_ms);
-    if (keeps_up) {
-        // Every frame of the last second held over 2 ms, none behind: the schedule sits later
-        // than the frames need. Moved earlier so the shortest hold is about 1 ms.
-        c.window_min_hold_ms =
-            c.window_frames == 0 ? hold_ms : (std::min)(c.window_min_hold_ms, hold_ms);
-        if (++c.window_frames >= 60) {
-            if (!c.window_behind && c.window_min_hold_ms > 2.0) {
-                const double trim_ms = c.window_min_hold_ms - 1.0;
-                slot -= Ns{static_cast<s64>(trim_ms * 1e6)};
-                c.trimmed_ms += trim_ms;
-            }
-            c.window_frames = 0;
-            c.window_behind = false;
-        }
-    } else {
-        c.window_frames = 0;
-        c.window_behind = false;
-    }
     report(now);
     // Held in CopyToSwapchainImpl after the copy is submitted (as FRITCHII_PACE_FIX 2), so the
     // present itself is what lands on the slot; that sets last_release.
