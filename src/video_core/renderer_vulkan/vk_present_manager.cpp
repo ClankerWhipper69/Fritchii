@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -185,6 +186,30 @@ PresentManager::PresentManager(const vk::Instance& instance_,
     present_wait2 = !device.IsKhrPresentWaitSupported() && device.IsKhrPresentWait2Supported();
     present_wait_enabled =
         use_present_thread && (device.IsKhrPresentWaitSupported() || present_wait2);
+    // FRITCHII_VRR_CADENCE (boot; 1 on, 0 off; default on where the driver has no
+    // VK_KHR_present_wait, i.e. AMD on Windows): release each frame at even intervals of the
+    // game's own frame time instead of pacing by "shown" reports. AMD's present wait 2 reports
+    // a frame 7-14 ms after its present, by a varying amount, so the present-wait pacer steered
+    // by late times and spread frames out more than no pacing did (30 FPS lock: 47% of frames
+    // more than 2 ms off 33.3 ms, against 28% unpaced). A variable refresh display shows each
+    // frame when it is presented, so even presents are even frames, with no display feedback.
+    {
+        const char* const value = std::getenv("FRITCHII_VRR_CADENCE");
+        const bool wanted = value != nullptr ? value[0] == '1'
+                                             : !device.IsKhrPresentWaitSupported();
+        cadence_enabled = use_present_thread && wanted;
+        if (cadence_enabled) {
+            present_wait_enabled = false;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Frame cadence (FRITCHII_VRR_CADENCE): {} ({}); frames are released at even "
+                 "intervals of the game's frame time",
+                 cadence_enabled ? "on" : "off",
+                 value != nullptr ? "set"
+                 : device.IsKhrPresentWaitSupported()
+                     ? "default off: this driver has present wait"
+                     : "default on: this driver has no present wait");
+    }
     LOG_INFO(Render_Vulkan, "Host pacing: present wait {}",
              !present_wait_enabled ? "unavailable, frames are not paced"
              : present_wait2       ? "supported (VK_KHR_present_wait2)"
@@ -402,12 +427,12 @@ void PresentManager::PresentThread(std::stop_token token) {
             // FRITCHII_SIBLING_CENSUS (dry): where this thread woke up to present.
             Common::NoteCensusCpu(Common::CensusThread::Present);
             bool held = false;
-            if (present_wait_enabled) {
+            if (present_wait_enabled || cadence_enabled) {
                 // Only this thread pops the queue: the frame stays at its front, and WaitPresent
                 // keeps waiting while it is held.
                 Frame* const next = present_queue.front();
                 lock.unlock();
-                held = PaceFrame(next, token);
+                held = cadence_enabled ? CadenceFrame(next) : PaceFrame(next, token);
                 lock.lock();
             } else {
                 NoteDisplayRefresh();
@@ -562,6 +587,103 @@ bool PresentManager::PaceFrame(Frame* frame, std::stop_token token) {
     Common::Nx2Timeline::Span span{"present: host pacing hold"};
     HoldUntil(target, &token);
     pacer.NoteHold(start, Clock::now());
+    return true;
+}
+
+bool PresentManager::CadenceFrame(Frame* frame) {
+    using Clock = std::chrono::steady_clock;
+    deferred_hold.reset();
+    NoteDisplayRefresh();
+    auto& c = cadence;
+    // The interval the game asks for (16.67 ms at 60 FPS, 33.33 at 30). Unknown, unpaced (an
+    // uncapped high refresh rate) or out of range: no hold, and the schedule starts over.
+    const long long guest_ns =
+        VideoCommon::Nx2Perf::g_guest_frame_interval_ns.load(std::memory_order_relaxed);
+    const bool unpaced = VideoCommon::Nx2Perf::g_guest_unpaced.load(std::memory_order_relaxed);
+    const auto arrival = frame->queued_at;
+    const auto report = [&](Clock::time_point now) {
+        if (c.report_start == Clock::time_point{}) {
+            c.report_start = now;
+        }
+        if (now - c.report_start < std::chrono::seconds{10}) {
+            return;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Frame cadence: {} frames, interval {:.3f} ms (game asks {:.3f}); held {} "
+                 "(mean {:.2f} ms, max {:.2f}), late {} (mean {:.2f} ms), started over {}, "
+                 "unpaced {}",
+                 c.frames, c.interval_ns / 1e6, static_cast<double>(guest_ns) / 1e6, c.held,
+                 c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.late,
+                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.unpaced);
+        c.report_start = now;
+        c.frames = c.held = c.late = c.reanchored = c.unpaced = 0;
+        c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = 0.0;
+    };
+    ++c.frames;
+    if (guest_ns < 4'000'000 || guest_ns > 100'000'000 || unpaced) {
+        ++c.unpaced;
+        c.last_release.reset();
+        c.last_arrival.reset();
+        c.interval_ns = 0.0;
+        report(Clock::now());
+        return false;
+    }
+    const double nominal = static_cast<double>(guest_ns);
+    // The interval frames are released at: the game's measured rate, a moving average of when
+    // its frames arrive (about 32 frames), within 3% of what it asks for. Releasing at exactly
+    // the asked rate would drift against a game running a hair slower or faster: frames would
+    // back up (input lag) or arrive late every time.
+    if (c.interval_ns == 0.0 || std::abs(c.nominal_ns - nominal) > nominal * 0.01) {
+        c.interval_ns = nominal;
+        c.nominal_ns = nominal;
+        c.last_release.reset();
+    } else if (c.last_arrival) {
+        const double gap = static_cast<double>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(arrival - *c.last_arrival)
+                .count());
+        if (gap > nominal * 0.5 && gap < nominal * 1.5) {
+            c.interval_ns += (gap - c.interval_ns) / 32.0;
+        }
+    }
+    c.last_arrival = arrival;
+    const double interval = std::clamp(c.interval_ns, nominal * 0.97, nominal * 1.03);
+    // Release when the GPU has rendered the frame, so the hold lines up the presents.
+    if (frame->render_tick != 0) {
+        Common::Nx2Timeline::Span span{"present: wait for frame render"};
+        scheduler.GetMasterSemaphore().Wait(frame->render_tick);
+    }
+    const auto now = Clock::now();
+    if (!c.last_release) {
+        c.last_release = now;
+        report(now);
+        return false;
+    }
+    const auto slot =
+        *c.last_release + std::chrono::nanoseconds{static_cast<s64>(interval)};
+    if (slot <= now) {
+        // Late: present at once. Over half a frame late (a hitch) starts the schedule over from
+        // here; a little late keeps the slot, so the next frame is not pushed back with it.
+        const double late_ms =
+            std::chrono::duration<double, std::milli>(now - slot).count();
+        ++c.late;
+        c.late_sum_ms += late_ms;
+        if (late_ms > interval / 2e6) {
+            ++c.reanchored;
+            c.last_release = now;
+        } else {
+            c.last_release = slot;
+        }
+        report(now);
+        return false;
+    }
+    const double hold_ms = std::chrono::duration<double, std::milli>(slot - now).count();
+    ++c.held;
+    c.hold_sum_ms += hold_ms;
+    c.hold_max_ms = (std::max)(c.hold_max_ms, hold_ms);
+    report(now);
+    // Held in CopyToSwapchainImpl after the copy is submitted (as FRITCHII_PACE_FIX 2), so the
+    // present itself is what lands on the slot; that sets last_release.
+    deferred_hold = DeferredHold{now, slot, true};
     return true;
 }
 
@@ -900,7 +1022,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             Common::Nx2Timeline::Span span{"present: host pacing hold"};
             HoldUntil(hold.target, nullptr);
         }
-        pacer.NoteHold(hold.start, std::chrono::steady_clock::now());
+        if (hold.cadence) {
+            // FRITCHII_VRR_CADENCE: the release is the present that follows; the schedule
+            // counts from the slot, so the wake-up's few microseconds do not add up.
+            cadence.last_release = hold.target;
+        } else {
+            pacer.NoteHold(hold.start, std::chrono::steady_clock::now());
+        }
     }
 
     // Present
