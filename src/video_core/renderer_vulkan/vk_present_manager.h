@@ -149,7 +149,8 @@ private:
         double interval_ns{}; ///< The game's pace: its frame arrivals' gap, moving average
         // Reported every 10 s.
         std::chrono::steady_clock::time_point report_start{};
-        u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{}, behind{}, capped{};
+        u32 frames{}, held{}, late{}, reanchored{}, fixed{}, adaptive{}, behind{}, capped{},
+            not_waited{};
         double hold_sum_ms{}, hold_max_ms{}, late_sum_ms{}, trimmed_ms{};
         // At the game's rate, the smallest hold over about a second: a schedule that holds
         // every frame longer than it needs is moved earlier by the extra (less delay).

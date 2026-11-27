@@ -617,12 +617,14 @@ bool PresentManager::CadenceFrame(Frame* frame) {
                  "Frame cadence: {} frames ({} at the game's rate, {} following its pace), pace "
                  "{:.3f} ms (game asks {:.3f}); held {} (mean {:.2f} ms, max {:.2f}, {} cut to the "
                  "limit), late {} (mean {:.2f} ms), started over {}, behind {}, moved earlier "
-                 "{:.2f} ms",
+                 "{:.2f} ms, due without a render wait {}",
                  c.frames, c.fixed, c.adaptive, c.interval_ns / 1e6, nominal / 1e6, c.held,
                  c.held ? c.hold_sum_ms / c.held : 0.0, c.hold_max_ms, c.capped, c.late,
-                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.behind, c.trimmed_ms);
+                 c.late ? c.late_sum_ms / c.late : 0.0, c.reanchored, c.behind, c.trimmed_ms,
+                 c.not_waited);
         c.report_start = now;
-        c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = c.behind = c.capped = 0;
+        c.frames = c.held = c.late = c.reanchored = c.fixed = c.adaptive = c.behind = c.capped =
+            c.not_waited = 0;
         c.hold_sum_ms = c.hold_max_ms = c.late_sum_ms = c.trimmed_ms = 0.0;
     };
     ++c.frames;
@@ -673,8 +675,22 @@ bool PresentManager::CadenceFrame(Frame* frame) {
         c.window_behind = true;
         spacing *= 0.5;
     }
-    // Release when the GPU has rendered the frame, so the hold lines up the presents.
-    if (frame->render_tick != 0) {
+    // Release when the GPU has rendered the frame, so the hold lines up the presents. Following
+    // the pace, a frame already due is not waited for: it is presented at once anyway, and
+    // waiting here for the GPU to finish it would put its copy to the screen behind the next
+    // frame's GPU work (with the GPU as the limit, uncapped, that costs frames).
+    // FRITCHII_CADENCE_RENDER_WAIT=1 always waits (as the first test builds did).
+    static const bool render_wait_always = [] {
+        const char* const value = std::getenv("FRITCHII_CADENCE_RENDER_WAIT");
+        return value != nullptr && value[0] == '1';
+    }();
+    bool wait_render = frame->render_tick != 0;
+    if (wait_render && !keeps_up && !render_wait_always && spacing > 0.0 && c.last_release &&
+        *c.last_release + Ns{static_cast<s64>(spacing)} <= Clock::now()) {
+        wait_render = false;
+        ++c.not_waited;
+    }
+    if (wait_render) {
         Common::Nx2Timeline::Span span{"present: wait for frame render"};
         scheduler.GetMasterSemaphore().Wait(frame->render_tick);
     }
