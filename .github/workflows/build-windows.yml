@@ -41,8 +41,43 @@ jobs:
         uses: actions/checkout@v5
 
       # The official binary's _MSC_VER is 1950 (the MSVC 14.50 toolset); the runner ships 14.44 and
-      # 14.52, so add 14.50 to its Visual Studio.
+      # 14.52, so add 14.50 to its Visual Studio. Installing it takes about 10 minutes, so the
+      # toolset's folders are kept in the cache (per runner image) and restored when they are
+      # complete; otherwise it is installed as before. "Check the toolchain" still stops the
+      # build within minutes if the compiler is not the official one.
+      - name: Locate Visual Studio
+        id: vs
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Write-Host "Visual Studio: $vs (image $env:ImageOS $env:ImageVersion)"
+          "path=$($vs -replace '\\', '/')" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "image=$env:ImageOS-$env:ImageVersion" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Restore the MSVC 14.50 toolset
+        id: msvc-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ steps.vs.outputs.path }}/VC/Tools/MSVC/14.50.*
+            ${{ steps.vs.outputs.path }}/VC/Auxiliary/Build/14.50
+          key: msvc-14.50-v1-${{ steps.vs.outputs.image }}
+
+      - name: Check the restored toolset
+        id: msvc-ok
+        shell: pwsh
+        run: |
+          $vs = '${{ steps.vs.outputs.path }}'
+          $tools = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Filter '14.50.*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $aux = Join-Path $vs 'VC/Auxiliary/Build/14.50'
+          $ok = $tools -and (Test-Path (Join-Path $tools.FullName 'bin/Hostx64/x64/cl.exe')) -and
+                (Test-Path (Join-Path $tools.FullName 'lib/x64/msvcrt.lib')) -and
+                (Get-ChildItem $aux -Filter 'Microsoft.VCToolsVersion.*' -ErrorAction SilentlyContinue)
+          Write-Host "Restored 14.50 toolset complete: $([bool]$ok)"
+          "ok=$(if ($ok) { 'true' } else { 'false' })" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
       - name: Install the MSVC 14.50 toolset
+        if: steps.msvc-ok.outputs.ok != 'true'
         shell: pwsh
         run: |
           $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
@@ -53,9 +88,20 @@ jobs:
             '--quiet', '--norestart', '--nocache')
           Write-Host "Visual Studio installer exit code: $($p.ExitCode)"
           Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') | ForEach-Object { $_.Name }
+          Get-ChildItem (Join-Path $vs 'VC\Auxiliary\Build') | ForEach-Object { $_.Name }
           if (-not (Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Filter '14.50.*')) {
             throw "MSVC 14.50 toolset did not install"
           }
+
+      - name: Save the MSVC 14.50 toolset
+        if: steps.msvc-ok.outputs.ok != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ steps.vs.outputs.path }}/VC/Tools/MSVC/14.50.*
+            ${{ steps.vs.outputs.path }}/VC/Auxiliary/Build/14.50
+          key: msvc-14.50-v1-${{ steps.vs.outputs.image }}
 
       # The official binary's _MSC_VER is 1950: the 14.50 toolset.
       - name: Set up MSVC
