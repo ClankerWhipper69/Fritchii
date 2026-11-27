@@ -237,18 +237,29 @@ bool Swapchain::AcquireNextImage(bool may_flush) {
 
 u64 Swapchain::Present(VkSemaphore render_semaphore) {
     const auto present_queue{device.GetPresentQueue()};
-    // Ids for vkWaitForPresentKHR (the host frame pacer). They only have to increase per
-    // swapchain, so one counter serves every swapchain this object creates.
-    const u64 present_id = device.IsKhrPresentWaitSupported() ? ++next_present_id : 0;
+    // Ids for vkWaitForPresentKHR or vkWaitForPresent2KHR (the host frame pacer). They only have
+    // to increase per swapchain, so one counter serves every swapchain this object creates.
+    const bool present_wait1 = device.IsKhrPresentWaitSupported();
+    const u64 present_id = present_wait1 || present_wait2 ? ++next_present_id : 0;
     const VkPresentIdKHR present_id_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
         .pNext = nullptr,
         .swapchainCount = 1,
         .pPresentIds = &present_id,
     };
+    const VkPresentId2KHR present_id2_info{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    const void* const present_next =
+        present_id == 0 ? nullptr
+        : present_wait1 ? static_cast<const void*>(&present_id_info)
+                        : static_cast<const void*>(&present_id2_info);
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = present_id != 0 ? &present_id_info : nullptr,
+        .pNext = present_next,
         .waitSemaphoreCount = render_semaphore ? 1U : 0U,
         .pWaitSemaphores = &render_semaphore,
         .swapchainCount = 1,
@@ -381,6 +392,21 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     if (device.IsKhrSwapchainMutableFormatEnabled()) {
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    }
+    // Present wait 2 (the host frame pacer where the driver has no VK_KHR_present_wait): only
+    // when this surface takes it, as the swapchain flags require.
+    present_wait2 = !device.IsKhrPresentWaitSupported() && device.IsKhrPresentWait2Supported() &&
+                    physical_device.GetSurfacePresentWait2Support(VkSurfaceKHR(surface));
+    if (present_wait2) {
+        swapchain_ci.flags |=
+            VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    }
+    {
+        static bool logged = false;
+        if (!std::exchange(logged, true) && device.IsKhrPresentWait2Supported()) {
+            LOG_INFO(Render_Vulkan, "Host pacing: present wait 2 {} on this window's surface",
+                     present_wait2 ? "supported" : "not supported");
+        }
     }
     // Request the size again to reduce the possibility of a TOCTOU race condition.
     const auto updated_capabilities = physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface));

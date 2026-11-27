@@ -3,7 +3,11 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <optional>
 #include <span>
@@ -26,6 +30,9 @@
 
 namespace Vulkan {
 namespace {
+
+/// Set by CreateInstance: VK_KHR_get_surface_capabilities2 is enabled on the instance.
+std::atomic<bool> g_surface_capabilities2{false};
 
 [[nodiscard]] bool AreExtensionsSupported(const vk::InstanceDispatch& dld, std::vector<VkExtensionProperties> const& properties, std::span<const char* const> extensions) {
     for (const char* extension : extensions) {
@@ -78,6 +85,13 @@ namespace {
     }
     if (window_type != Core::Frontend::WindowSystemType::Headless) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        // Optional: VK_KHR_present_id2 and VK_KHR_present_wait2 need it, which is how the host
+        // frame pacer runs on drivers that offer present wait 2 but not present wait (AMD on
+        // Windows).
+        if (AreExtensionsSupported(dld, properties,
+                                   std::array{VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME})) {
+            extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        }
     }
     // Probe optional extensions against the same snapshot the caller verifies against, so the
     // check here and the verification in CreateInstance can never disagree (see TOCTOU note below).
@@ -187,7 +201,21 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan instance function pointers");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
+    g_surface_capabilities2.store(
+        dld.vkGetPhysicalDeviceSurfaceCapabilities2KHR != nullptr &&
+            std::ranges::any_of(extensions,
+                                [](const char* name) {
+                                    return std::strcmp(
+                                               name,
+                                               VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) ==
+                                           0;
+                                }),
+        std::memory_order_relaxed);
     return instance;
+}
+
+bool IsSurfaceCapabilities2Enabled() {
+    return g_surface_capabilities2.load(std::memory_order_relaxed);
 }
 
 } // namespace Vulkan

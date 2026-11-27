@@ -199,6 +199,7 @@ struct InstanceDispatch {
     PFN_vkGetPhysicalDeviceToolProperties vkGetPhysicalDeviceToolProperties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties{};
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR{};
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR vkGetPhysicalDeviceSurfaceCapabilities2KHR{};
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR vkGetPhysicalDeviceSurfaceFormatsKHR{};
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR vkGetPhysicalDeviceSurfacePresentModesKHR{};
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR{};
@@ -364,6 +365,7 @@ struct DeviceDispatch : InstanceDispatch {
 #endif
     PFN_vkGetPipelineExecutablePropertiesKHR vkGetPipelineExecutablePropertiesKHR{};
     PFN_vkWaitForPresentKHR vkWaitForPresentKHR{};
+    PFN_vkWaitForPresent2KHR vkWaitForPresent2KHR{};
     PFN_vkGetPipelineExecutableStatisticsKHR vkGetPipelineExecutableStatisticsKHR{};
     PFN_vkGetQueryPoolResults vkGetQueryPoolResults{};
     PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT{};
@@ -1191,6 +1193,22 @@ public:
                    : VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
+    /// vkWaitForPresent2KHR (VK_KHR_present_wait2); VK_ERROR_FEATURE_NOT_PRESENT when the
+    /// function was not loaded.
+    VkResult WaitForPresent2KHR(VkSwapchainKHR swapchain, u64 present_id,
+                                u64 timeout_ns) const noexcept {
+        if (!dld->vkWaitForPresent2KHR) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const VkPresentWait2InfoKHR info{
+            .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+            .pNext = nullptr,
+            .presentId = present_id,
+            .timeout = timeout_ns,
+        };
+        return dld->vkWaitForPresent2KHR(handle, swapchain, &info);
+    }
+
     std::vector<VkPipelineExecutableStatisticKHR> GetPipelineExecutableStatisticsKHR(
         VkPipeline pipeline, u32 executable_index) const;
 
@@ -1288,6 +1306,11 @@ public:
     bool GetSurfaceSupportKHR(u32 queue_family_index, VkSurfaceKHR) const;
 
     VkSurfaceCapabilitiesKHR GetSurfaceCapabilitiesKHR(VkSurfaceKHR) const;
+
+    /// Whether the surface takes present ids 2 and present wait 2 (VK_KHR_present_id2 and
+    /// VK_KHR_present_wait2, through vkGetPhysicalDeviceSurfaceCapabilities2KHR). False when the
+    /// query is unavailable or fails.
+    bool GetSurfacePresentWait2Support(VkSurfaceKHR) const noexcept;
 
     std::vector<VkSurfaceFormatKHR> GetSurfaceFormatsKHR(VkSurfaceKHR) const;
 

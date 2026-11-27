@@ -365,6 +365,10 @@ void HostPacer::NoteShown(u64 id, Clock::time_point shown, bool was_lost) {
     ++frames;
     if (entry) {
         latency_sum_ms += Ms{shown - entry->submitted}.count();
+        const double latency_ns = static_cast<double>(Ns{shown - entry->submitted}.count());
+        shown_latency_ns = shown_latency_ns == 0.0
+                               ? latency_ns
+                               : shown_latency_ns + (latency_ns - shown_latency_ns) / 16.0;
     }
     if (last_shown && last_shown_id + 1 == id) {
         const double interval = static_cast<double>(Ns{shown - *last_shown}.count());

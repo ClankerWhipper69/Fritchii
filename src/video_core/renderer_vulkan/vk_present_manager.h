@@ -134,6 +134,7 @@ private:
         bool lost;
     };
     bool present_wait_enabled{};
+    bool present_wait2{}; ///< The pacer waits with vkWaitForPresent2KHR (VK_KHR_present_wait2)
     HostPacer pacer;
     /// FRITCHII_PACE_FIX 2: PaceFrame's hold, taken in CopyToSwapchainImpl before the present.
     struct DeferredHold {

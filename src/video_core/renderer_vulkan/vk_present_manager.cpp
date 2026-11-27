@@ -180,11 +180,16 @@ PresentManager::PresentManager(const vk::Instance& instance_,
         free_queue.push_back(&frame);
     }
 
-    present_wait_enabled = use_present_thread && device.IsKhrPresentWaitSupported();
+    // AMD's Windows driver has no VK_KHR_present_wait but offers VK_KHR_present_wait2: the pacer
+    // waits with vkWaitForPresent2KHR there (the device enables only one of the two).
+    present_wait2 = !device.IsKhrPresentWaitSupported() && device.IsKhrPresentWait2Supported();
+    present_wait_enabled =
+        use_present_thread && (device.IsKhrPresentWaitSupported() || present_wait2);
     LOG_INFO(Render_Vulkan, "Host pacing: present wait {}",
-             present_wait_enabled ? "supported" : "unavailable, frames are not paced");
-    // What the driver offers for a pacer later (probe only, nothing uses them): AMD's Windows
-    // driver has no present wait; a present_wait2 there would let the host pacer run.
+             !present_wait_enabled ? "unavailable, frames are not paced"
+             : present_wait2       ? "supported (VK_KHR_present_wait2)"
+                                   : "supported");
+    // What the driver offers, for reports.
     {
         const auto& extensions = device.GetAvailableExtensions();
         const auto has = [&extensions](std::string_view name) {
@@ -494,8 +499,15 @@ bool PresentManager::PaceFrame(Frame* frame, std::stop_token token) {
         Common::Nx2Timeline::Span span{"present: wait until shown"};
         // At most a refresh and a half: a driver whose present wait never signals would hold
         // every frame for the whole wait (the pacer turns itself off after a few of these).
-        const auto limit = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            pacer.RefreshPeriod() * 3 / 2 + std::chrono::milliseconds{2});
+        // Drivers that report frames shown later than that (AMD's present wait 2: 7-14 ms at
+        // 240 Hz) get their own measured present-to-shown time plus a refresh, up to 34 ms;
+        // with present wait 2 the first frames assume two refreshes until it is measured.
+        const auto period = pacer.RefreshPeriod();
+        const auto measured = (std::max)(pacer.ShownLatency(),
+                                         present_wait2 ? period * 2 : std::chrono::nanoseconds{});
+        const auto limit = std::chrono::duration_cast<std::chrono::nanoseconds>((std::min)(
+            (std::max)(period * 3 / 2, measured + period) + std::chrono::milliseconds{2},
+            std::chrono::nanoseconds{std::chrono::milliseconds{34}}));
         std::unique_lock sl{shown_mutex};
         const bool shown = shown_cv.wait_for(sl, limit, [&] {
             return token.stop_requested() ||
@@ -588,7 +600,9 @@ void PresentManager::PresentWaitThread(std::stop_token token) {
         const VkResult result = [&] {
             Common::Nx2Timeline::ArgSpan timeline_span{"present-wait: vkWaitForPresentKHR",
                                                        {"id", item.id}};
-            return device.GetLogical().WaitForPresentKHR(item.swapchain, item.id, 4'000'000);
+            return present_wait2
+                       ? device.GetLogical().WaitForPresent2KHR(item.swapchain, item.id, 4'000'000)
+                       : device.GetLogical().WaitForPresentKHR(item.swapchain, item.id, 4'000'000);
         }();
         const auto now = std::chrono::steady_clock::now();
         wl.unlock();

@@ -49,6 +49,7 @@
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_kept_blocks.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -2387,6 +2388,20 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     RemoveExtensionFeatureIfUnsuitable(extensions.present_id, features.present_id,
                                        VK_KHR_PRESENT_ID_EXTENSION_NAME);
+
+    // VK_KHR_present_id2, VK_KHR_present_wait2: the same pacer on drivers that offer these but no
+    // VK_KHR_present_wait (AMD's Windows driver). Only then, so drivers with present wait keep
+    // the path they had; both need VK_KHR_get_surface_capabilities2 on the instance.
+    const bool want_present_wait2 =
+        !(extensions.present_id && extensions.present_wait) && IsSurfaceCapabilities2Enabled();
+    extensions.present_id2 =
+        want_present_wait2 && extensions.present_id2 && features.present_id2.presentId2;
+    extensions.present_wait2 = extensions.present_id2 && extensions.present_wait2 &&
+                               features.present_wait2.presentWait2;
+    RemoveExtensionFeatureIfUnsuitable(extensions.present_wait2, features.present_wait2,
+                                       VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+    RemoveExtensionFeatureIfUnsuitable(extensions.present_id2, features.present_id2,
+                                       VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
 
     // VK_EXT_color_write_enable
     extensions.color_write_enable = features.color_write_enable.colorWriteEnable;

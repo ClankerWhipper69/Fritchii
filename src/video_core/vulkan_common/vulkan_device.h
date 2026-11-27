@@ -86,6 +86,8 @@ struct VmaBudget;
             pipeline_executable_properties)                                                        \
     FEATURE(KHR, PresentId, PRESENT_ID, present_id)                                                \
     FEATURE(KHR, PresentWait, PRESENT_WAIT, present_wait)                                          \
+    FEATURE(KHR, PresentId2, PRESENT_ID_2, present_id2)                                            \
+    FEATURE(KHR, PresentWait2, PRESENT_WAIT_2, present_wait2)                                      \
     FEATURE(KHR, ShaderQuadControl, SHADER_QUAD_CONTROL, shader_quad_control)                      \
     FEATURE(KHR, ShaderMaximalReconvergence, SHADER_MAXIMAL_RECONVERGENCE,                        \
             shader_maximal_reconvergence)                                                        \
@@ -872,6 +874,13 @@ FN_MAX_LIMIT_LIST
     /// Whether presents can carry ids and be waited on until shown (the host frame pacer).
     bool IsKhrPresentWaitSupported() const {
         return extensions.present_id && extensions.present_wait;
+    }
+
+    /// VK_KHR_present_id2 and VK_KHR_present_wait2: the host frame pacer's present wait on
+    /// drivers without VK_KHR_present_wait (AMD on Windows). Each swapchain still has to support
+    /// it (PhysicalDevice::GetSurfacePresentWait2Support).
+    bool IsKhrPresentWait2Supported() const {
+        return extensions.present_id2 && extensions.present_wait2;
     }
 
     /// FRITCHII_PIPELINE_BINARY is on and the device has VK_KHR_pipeline_binary (with

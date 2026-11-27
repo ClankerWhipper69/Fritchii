@@ -247,6 +247,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkGetDeviceFaultInfoEXT);
     X(vkGetPipelineExecutablePropertiesKHR);
     X(vkWaitForPresentKHR);
+    X(vkWaitForPresent2KHR);
     X(vkGetPipelineExecutableStatisticsKHR);
     X(vkGetSemaphoreCounterValue);
     X(vkMapMemory);
@@ -349,6 +350,7 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkGetPhysicalDeviceFormatProperties2);
     X(vkGetPhysicalDeviceProperties2);
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    X(vkGetPhysicalDeviceSurfaceCapabilities2KHR);
     X(vkGetPhysicalDeviceSurfaceFormatsKHR);
     X(vkGetPhysicalDeviceSurfacePresentModesKHR);
     X(vkGetPhysicalDeviceSurfaceSupportKHR);
@@ -1466,6 +1468,37 @@ VkSurfaceCapabilitiesKHR PhysicalDevice::GetSurfaceCapabilitiesKHR(VkSurfaceKHR 
     VkSurfaceCapabilitiesKHR capabilities;
     Check(dld->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities));
     return capabilities;
+}
+
+bool PhysicalDevice::GetSurfacePresentWait2Support(VkSurfaceKHR surface) const noexcept {
+    if (!dld->vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+        return false;
+    }
+    VkSurfaceCapabilitiesPresentWait2KHR wait2{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+        .pNext = nullptr,
+        .presentWait2Supported = VK_FALSE,
+    };
+    VkSurfaceCapabilitiesPresentId2KHR id2{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+        .pNext = &wait2,
+        .presentId2Supported = VK_FALSE,
+    };
+    const VkPhysicalDeviceSurfaceInfo2KHR info{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+        .pNext = nullptr,
+        .surface = surface,
+    };
+    VkSurfaceCapabilities2KHR capabilities{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+        .pNext = &id2,
+        .surfaceCapabilities = {},
+    };
+    if (dld->vkGetPhysicalDeviceSurfaceCapabilities2KHR(physical_device, &info, &capabilities) !=
+        VK_SUCCESS) {
+        return false;
+    }
+    return id2.presentId2Supported == VK_TRUE && wait2.presentWait2Supported == VK_TRUE;
 }
 
 std::vector<VkSurfaceFormatKHR> PhysicalDevice::GetSurfaceFormatsKHR(VkSurfaceKHR surface) const {

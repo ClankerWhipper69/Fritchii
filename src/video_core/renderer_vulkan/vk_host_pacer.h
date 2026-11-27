@@ -94,6 +94,12 @@ public:
         return std::chrono::nanoseconds{static_cast<s64>(refresh_ns)};
     }
 
+    /// Smoothed time from a present to its shown report (0 until a frame was reported shown).
+    /// Drivers differ: AMD's present wait 2 reports a frame 2-3 refreshes after its present.
+    [[nodiscard]] std::chrono::nanoseconds ShownLatency() const {
+        return std::chrono::nanoseconds{static_cast<s64>(shown_latency_ns)};
+    }
+
 private:
     struct Submitted {
         u64 id;
@@ -140,6 +146,7 @@ private:
     std::array<u32, 6> refreshes_shown{}; // 0 (same refresh), 1, 2, 3, 4, 5+
     u32 frames{}, held{}, missed{}, lost{}, caught_up{};
     double interval_sum_ms{}, interval_max_ms{}, hold_sum_ms{}, latency_sum_ms{};
+    double shown_latency_ns{}; ///< ShownLatency: moving average over about 16 frames
     // Why frames missed their refresh, and the present path's time (FRITCHII_PACE_FIX's proof).
     u32 missed_catch_up{}, missed_woke{}, missed_copy{}, missed_after{}, game_late{}, early{};
     u32 copies{};

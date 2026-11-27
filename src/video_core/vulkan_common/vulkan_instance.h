@@ -26,4 +26,8 @@ namespace Vulkan {
     Core::Frontend::WindowSystemType window_type = Core::Frontend::WindowSystemType::Headless,
     bool enable_validation = false);
 
+/// Whether the last created instance enabled VK_KHR_get_surface_capabilities2. VK_KHR_present_id2
+/// and VK_KHR_present_wait2 depend on it (the host frame pacer on drivers without present wait).
+[[nodiscard]] bool IsSurfaceCapabilities2Enabled();
+
 } // namespace Vulkan

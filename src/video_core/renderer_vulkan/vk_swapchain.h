@@ -151,6 +151,9 @@ private:
     u32 image_index{};
     u32 frame_index{};
     u64 next_present_id{};
+    /// The current swapchain takes VkPresentId2KHR and vkWaitForPresent2KHR (created with
+    /// VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR and VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR).
+    bool present_wait2{};
 
     VkFormat image_view_format{};
     VkExtent2D extent{};
