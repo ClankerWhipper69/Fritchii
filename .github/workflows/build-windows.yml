@@ -5,6 +5,13 @@ name: build-windows
 
 on:
   workflow_dispatch:
+    inputs:
+      symbols:
+        description: >-
+          Profiling build: the same code with debug symbols (fritchii.pdb), for
+          EDEN_NX2_SAMPLE_PROFILE reports. Not for play tests.
+        type: boolean
+        default: false
   push:
     branches:
       - amd-pacing-test
@@ -24,7 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-windows-${{ github.ref }}
+  # A profiling build and a play build of the same branch run side by side.
+  group: build-windows-${{ github.ref }}-${{ inputs.symbols && 'profiling' || 'play' }}
   cancel-in-progress: true
 
 jobs:
@@ -181,18 +189,27 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .sccache
-          key: objects-windows-x86_64-clangcl20-v4-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ inputs.symbols && 'objects-windows-x86_64-clangcl20-z7-v1' || 'objects-windows-x86_64-clangcl20-v4' }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            objects-windows-x86_64-clangcl20-v4-${{ github.sha }}-
-            objects-windows-x86_64-clangcl20-v4-
+            ${{ inputs.symbols && 'objects-windows-x86_64-clangcl20-z7-v1' || 'objects-windows-x86_64-clangcl20-v4' }}-${{ github.sha }}-
+            ${{ inputs.symbols && 'objects-windows-x86_64-clangcl20-z7-v1' || 'objects-windows-x86_64-clangcl20-v4' }}-
 
       # ENABLE_WERROR=OFF: v6.5's own source fails its -Werror flags under clang-cl 20 and 22
       # (unused-lambda-capture), so the official binary was configured without them. Warnings
       # do not change the generated code.
       # Same configuration as upstream's Windows release (the update checker stays on, as in every
       # upstream build; decline any update offer, which would replace this build).
+      # A profiling build adds only debug information: /Z7 through CFLAGS/CXXFLAGS (CMake puts
+      # them before its own defaults, which stay), and /DEBUG with lld-link's usual /OPT:REF,ICF
+      # (with /DEBUG it would otherwise keep unreferenced and identical functions), so the code
+      # is the test build's.
       - name: Configure Windows
         shell: bash
+        env:
+          # Dash spellings: Git Bash rewrites a leading "/Z7" into a Windows path.
+          CFLAGS: ${{ inputs.symbols && '-Z7' || '' }}
+          CXXFLAGS: ${{ inputs.symbols && '-Z7' || '' }}
+          LDFLAGS: ${{ inputs.symbols && '-DEBUG:FULL -OPT:REF -OPT:ICF' || '' }}
         run: >-
           cmake -S . -B build/release -G Ninja
           -DCMAKE_BUILD_TYPE=Release
@@ -204,7 +221,7 @@ jobs:
           -DYUZU_USE_BUNDLED_SDL3=ON
           -DENABLE_UPDATE_CHECKER=ON
           -DENABLE_WERROR=OFF
-          -DLICHII_BUILD_TAG=amd-pacing-${{ github.run_number }}
+          -DLICHII_BUILD_TAG=amd-pacing-${{ inputs.symbols && 'profiling-' || '' }}${{ github.run_number }}
           -DLICHII_BUILD_PLATFORM=windows-x86_64
           -DUSE_DISCORD_PRESENCE=OFF
           -DCMAKE_C_COMPILER_LAUNCHER=sccache
@@ -255,6 +272,11 @@ jobs:
           Remove-Item -ErrorAction SilentlyContinue build/release/bin/nx2_switches.txt
           # Portable mode: an empty "user" folder next to the exe keeps this build's config,
           # shader cache and saves apart from the official install's %APPDATA%\fritchii.
+          if ('${{ inputs.symbols }}' -eq 'true') {
+            $pdb = Get-Item build/release/bin/fritchii.pdb -ErrorAction SilentlyContinue
+            if (-not $pdb) { throw "Profiling build: build/release/bin/fritchii.pdb was not produced" }
+            Write-Host ("fritchii.pdb: {0:N0} MiB" -f ($pdb.Length / 1MB))
+          }
           New-Item -ItemType Directory -Force build/release/bin/user | Out-Null
           "This build keeps its data in this folder, apart from the official Fritchii." |
             Out-File -Encoding utf8 build/release/bin/user/README.txt
@@ -262,7 +284,7 @@ jobs:
       - name: Upload Windows binary
         uses: actions/upload-artifact@v7
         with:
-          name: fritchii-amd-pacing-windows-x86_64-${{ github.run_number }}
+          name: fritchii-amd-${{ inputs.symbols && 'profiling' || 'pacing' }}-windows-x86_64-${{ github.run_number }}
           path: build/release/bin/
           if-no-files-found: error
           retention-days: 14
