@@ -372,23 +372,102 @@ public:
     void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
         const GuestMappingInFlight in_flight;
         const Common::Nx2Hitch::Scope timed{Common::Nx2Hitch::Cause::HostMap, length}; // before the lock
+        const u64 begin_ns = Common::Nx2Hitch::NowNs();
         std::unique_lock lock{placeholder_mutex};
+        ++map_stats.map_calls;
+        map_stats.map_bytes += length;
+        ++map_stats.map_sizes[MapStats::SizeClass(length)];
+        if (const auto recent = map_stats.recent_unmaps.find(virtual_offset);
+            recent != map_stats.recent_unmaps.end()) {
+            if (begin_ns - recent->second.when_ns < u64{2'000'000'000}) {
+                ++(recent->second.host_offset == host_offset && recent->second.length == length
+                       ? map_stats.remap_same
+                       : map_stats.remap_other);
+            }
+            map_stats.recent_unmaps.erase(recent);
+        }
         if (!IsNiechePlaceholder(virtual_offset, length)) {
             Split(virtual_offset, length);
+            ++map_stats.map_splits;
         }
         ASSERT(placeholders.find({virtual_offset, virtual_offset + length}) == placeholders.end());
         TrackPlaceholder(virtual_offset, host_offset, length);
 
         MapView(virtual_offset, host_offset, length);
+        map_stats.map_ns += Common::Nx2Hitch::NowNs() - begin_ns;
+        MaybeReportMapStats();
     }
 
     void Unmap(size_t virtual_offset, size_t length) {
         const GuestMappingInFlight in_flight;
         const Common::Nx2Hitch::Scope timed{Common::Nx2Hitch::Cause::HostUnmap, length}; // before the lock
+        const u64 begin_ns = Common::Nx2Hitch::NowNs();
         std::scoped_lock lock{placeholder_mutex};
+        ++map_stats.unmap_calls;
+        map_stats.unmap_bytes += length;
 
         // Unmap until there are no more placeholders
         while (UnmapOnePlaceholder(virtual_offset, length)) {
+        }
+        map_stats.unmap_ns += Common::Nx2Hitch::NowNs() - begin_ns;
+        MaybeReportMapStats();
+    }
+
+    /// FRITCHII_HOST_MAP_STATS (diagnostics, test builds): what the guest's maps and unmaps cost
+    /// in Windows calls, logged every 10 s while there are any. Under placeholder_mutex.
+    struct MapStats {
+        static size_t SizeClass(size_t length) {
+            const size_t pages = length >> 12;
+            return pages <= 1 ? 0 : pages < 16 ? 1 : pages < 256 ? 2 : 3;
+        }
+        struct RecentUnmap {
+            size_t host_offset;
+            size_t length;
+            u64 when_ns;
+        };
+        u64 next_report_ns{};
+        u64 map_calls{}, map_bytes{}, map_splits{}, map_ns{};
+        std::array<u64, 4> map_sizes{};
+        u64 unmap_calls{}, unmap_bytes{}, unmap_ns{};
+        u64 views_mapped{}, views_unmapped{}, split_unmaps{}, coalesces{};
+        std::array<u64, 4> unmap_view_sizes{};
+        u64 remap_same{}, remap_other{};
+        /// Whole views unmapped in the last 2 s, by guest offset: a map of the same offset finds
+        /// out whether the game maps the same pages back (they could be kept).
+        ::Common::unordered_map<size_t, RecentUnmap> recent_unmaps;
+    } map_stats;
+
+    void MaybeReportMapStats() {
+        auto& m = map_stats;
+        const u64 now = Common::Nx2Hitch::NowNs();
+        if (m.next_report_ns == 0) {
+            m.next_report_ns = now + u64{10'000'000'000};
+            return;
+        }
+        if (now < m.next_report_ns) {
+            return;
+        }
+        m.next_report_ns = now + u64{10'000'000'000};
+        LOG_INFO(HW_Memory,
+                 "Host map (FRITCHII_HOST_MAP_STATS) 10 s: maps {} ({} MiB; 1 page {}, 2-15 {}, "
+                 "16-255 {}, 256+ {}; {} split a placeholder) in {:.1f} ms; unmaps {} ({} MiB) "
+                 "in {:.1f} ms: views unmapped {} (1 page {}, 2-15 {}, 16-255 {}, 256+ {}), "
+                 "split {}, coalesces {}; views mapped {}; maps of a view unmapped in the last "
+                 "2 s: same pages {}, other pages {}",
+                 m.map_calls, m.map_bytes >> 20, m.map_sizes[0], m.map_sizes[1], m.map_sizes[2],
+                 m.map_sizes[3], m.map_splits, static_cast<double>(m.map_ns) / 1e6,
+                 m.unmap_calls, m.unmap_bytes >> 20, static_cast<double>(m.unmap_ns) / 1e6,
+                 m.views_unmapped, m.unmap_view_sizes[0], m.unmap_view_sizes[1],
+                 m.unmap_view_sizes[2], m.unmap_view_sizes[3], m.split_unmaps, m.coalesces,
+                 m.views_mapped, m.remap_same, m.remap_other);
+        m.map_calls = m.map_bytes = m.map_splits = m.map_ns = 0;
+        m.map_sizes = {};
+        m.unmap_calls = m.unmap_bytes = m.unmap_ns = 0;
+        m.views_mapped = m.views_unmapped = m.split_unmaps = m.coalesces = 0;
+        m.unmap_view_sizes = {};
+        m.remap_same = m.remap_other = 0;
+        if (m.recent_unmaps.size() > 65536) {
+            m.recent_unmaps.clear();
         }
     }
 
@@ -639,6 +718,16 @@ private:
                                   MEM_PRESERVE_PLACEHOLDER)) {
             LOG_CRITICAL(HW_Memory, "Failed to unmap placeholder");
         }
+        ++map_stats.views_unmapped;
+        ++map_stats.unmap_view_sizes[MapStats::SizeClass(placeholder_end - placeholder_begin)];
+        if (splits) {
+            ++map_stats.split_unmaps;
+        } else {
+            map_stats.recent_unmaps.insert_or_assign(
+                placeholder_begin,
+                MapStats::RecentUnmap{host_offset, placeholder_end - placeholder_begin,
+                                      Common::Nx2Hitch::NowNs()});
+        }
         // If we have to remap memory regions due to partial unmaps, we are in a data race as
         // Windows doesn't support remapping memory without unmapping first. Avoid adding any extra
         // logic within the panic region described below.
@@ -750,6 +839,7 @@ private:
     }
 
     void MapView(size_t virtual_offset, size_t host_offset, size_t length) {
+        ++map_stats.views_mapped;
         if (!pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
                                 length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
             LOG_CRITICAL(HW_Memory, "Failed to map placeholder");
@@ -764,6 +854,7 @@ private:
     }
 
     void Coalesce(size_t virtual_offset, size_t length) {
+        ++map_stats.coalesces;
         if (!VirtualFreeEx(process, reinterpret_cast<LPVOID>(virtual_base + virtual_offset), length,
                            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
             LOG_CRITICAL(HW_Memory, "Failed to coalesce placeholders");
