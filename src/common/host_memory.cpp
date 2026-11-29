@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <vector>
@@ -188,6 +189,57 @@ bool ReserveGuestMemory() {
     return value == nullptr || value[0] != '0';
 }
 
+/// FRITCHII_HOSTMEM_SHARD_MIB (boot; default 256, 0 = one section as before): the guest memory is
+/// made as one section per N MiB instead of one section. A guest map is a view of the section, and
+/// in play the one section has ~24,000 views. Windows' large-page rebuild (nt!MiRebuildLargePages,
+/// a system work item the emulator cannot stop) checks every view of a page's section for each
+/// page it moves, holding the section's view lock shared, while MapViewOfFile3 and
+/// UnmapViewOfFile2 need it exclusive: guest maps and unmaps then wait 100-370 us each, in bursts
+/// of seconds (20x their usual cost at Kakariko; the cause found by another tester on an ETW
+/// trace). With a section per 256 MiB, the rebuild checks only the views of the section it is in,
+/// and a map waits only when the rebuild works on that section. The backing view stays one
+/// contiguous range (one view per section, side by side), so backing_base + offset is unchanged
+/// everywhere; a guest map across a section boundary becomes one view per section.
+/// Even values 2-65536 (sections stay 2 MiB aligned, so a 64 KiB granule never spans two);
+/// anything else, or more than 8,192 sections, means one section (logged).
+size_t GuestMemoryShardBytes(size_t backing_size) {
+    const char* const value = std::getenv("FRITCHII_HOSTMEM_SHARD_MIB");
+    size_t mib = 256;
+    if (value != nullptr && value[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 10);
+        if (end == value || *end != '\0' || parsed > 65536 || (parsed != 0 && parsed % 2 != 0)) {
+            LOG_WARNING(HW_Memory,
+                        "FRITCHII_HOSTMEM_SHARD_MIB={} is not 0 or an even number of MiB from 2 "
+                        "to 65536: guest memory in one section",
+                        value);
+            return 0;
+        }
+        mib = static_cast<size_t>(parsed);
+        if (mib == 0) {
+            return 0;
+        }
+        if (mib < 16) {
+            LOG_WARNING(HW_Memory,
+                        "FRITCHII_HOSTMEM_SHARD_MIB={}: sections under 16 MiB split many more guest "
+                        "maps in two",
+                        mib);
+        }
+    }
+    const size_t bytes = mib << 20;
+    if (bytes >= backing_size) {
+        return 0;
+    }
+    if ((backing_size + bytes - 1) / bytes > 8192) {
+        LOG_WARNING(HW_Memory,
+                    "FRITCHII_HOSTMEM_SHARD_MIB={} would make over 8192 sections: guest memory in "
+                    "one section",
+                    mib);
+        return 0;
+    }
+    return bytes;
+}
+
 /// The views of a reserved section, for ReservedPageHandler.
 struct ReservedViews {
     std::atomic<bool> active{};
@@ -274,48 +326,15 @@ public:
         }
 
         reserved = ReserveGuestMemory();
-        // Allocate backing file map (SEC_RESERVE with EDEN_NX2_SEC_RESERVE). SEC_COMMIT charges all of it to the commit limit up front, and
-        // when the free commit is only just above its size the call fails with
-        // ERROR_NO_SYSTEM_RESOURCES without growing a system-managed page file. The emulator then
-        // runs the whole session without fastmem (Ocarina of Time: 20-25% fewer fps). A private
-        // commit of the same size does grow the page file, so make one, release it and try again.
-        for (int attempt = 1; attempt <= BackingAttempts && !backing_handle; ++attempt) {
-            backing_handle = pfn_CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE, reserved ? SEC_RESERVE : SEC_COMMIT, backing_size, nullptr, nullptr, 0);
-            if (backing_handle) {
-                if (attempt > 1) {
-                    LOG_INFO(HW_Memory, "Allocated {} MiB of backing memory on attempt {}", backing_size >> 20, attempt);
-                }
-                break;
-            }
-            const DWORD error = GetLastError();
-            MEMORYSTATUSEX status{};
-            status.dwLength = sizeof(status);
-            GlobalMemoryStatusEx(&status);
-            LOG_WARNING(HW_Memory, "Failed to allocate {} MiB of backing memory (attempt {}, error {}, {} MiB of commit free)",
-                        backing_size >> 20, attempt, error, status.ullAvailPageFile >> 20);
-            if (void* const probe = VirtualAlloc(nullptr, backing_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
-                VirtualFree(probe, 0, MEM_RELEASE);
-            }
-            if (attempt < BackingAttempts) {
-                Sleep(50);
-            }
-        }
-        if (!backing_handle) {
-            LOG_CRITICAL(HW_Memory, "Failed to allocate {} MiB of backing memory", backing_size >> 20);
-            return false;
-        }
-        // Allocate a virtual memory for the backing file map as placeholder
-        backing_base = static_cast<u8*>(pfn_VirtualAlloc2(process, nullptr, backing_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-        if (!backing_base) {
+        shard_bytes = GuestMemoryShardBytes(backing_size);
+        if (shard_bytes != 0 && !InitShardedBacking()) {
+            LOG_WARNING(HW_Memory,
+                        "FRITCHII_HOSTMEM_SHARD_MIB: guest memory in sections failed; one section "
+                        "instead");
             Release();
-            LOG_CRITICAL(HW_Memory, "Failed to reserve {} MiB of virtual memory", backing_size >> 20);
-            return false;
+            shard_bytes = 0;
         }
-        // Map backing placeholder
-        void* const ret = pfn_MapViewOfFile3(backing_handle, process, backing_base, 0, backing_size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
-        if (ret != backing_base) {
-            Release();
-            LOG_CRITICAL(HW_Memory, "Failed to map {} MiB of virtual memory", backing_size >> 20);
+        if (shard_bytes == 0 && !InitOneBacking()) {
             return false;
         }
         // Allocate virtual address placeholder
@@ -341,24 +360,145 @@ public:
         return true;
     }
 
+    /// The guest memory as one section and one backing view (FRITCHII_HOSTMEM_SHARD_MIB=0).
+    bool InitOneBacking() {
+        // Allocate backing file map (SEC_RESERVE with EDEN_NX2_SEC_RESERVE). SEC_COMMIT charges all of it to the commit limit up front, and
+        // when the free commit is only just above its size the call fails with
+        // ERROR_NO_SYSTEM_RESOURCES without growing a system-managed page file. The emulator then
+        // runs the whole session without fastmem (Ocarina of Time: 20-25% fewer fps). A private
+        // commit of the same size does grow the page file, so make one, release it and try again.
+        HANDLE handle{};
+        for (int attempt = 1; attempt <= BackingAttempts && !handle; ++attempt) {
+            handle = pfn_CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE, reserved ? SEC_RESERVE : SEC_COMMIT, backing_size, nullptr, nullptr, 0);
+            if (handle) {
+                if (attempt > 1) {
+                    LOG_INFO(HW_Memory, "Allocated {} MiB of backing memory on attempt {}", backing_size >> 20, attempt);
+                }
+                break;
+            }
+            const DWORD error = GetLastError();
+            MEMORYSTATUSEX status{};
+            status.dwLength = sizeof(status);
+            GlobalMemoryStatusEx(&status);
+            LOG_WARNING(HW_Memory, "Failed to allocate {} MiB of backing memory (attempt {}, error {}, {} MiB of commit free)",
+                        backing_size >> 20, attempt, error, status.ullAvailPageFile >> 20);
+            if (void* const probe = VirtualAlloc(nullptr, backing_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                VirtualFree(probe, 0, MEM_RELEASE);
+            }
+            if (attempt < BackingAttempts) {
+                Sleep(50);
+            }
+        }
+        if (!handle) {
+            LOG_CRITICAL(HW_Memory, "Failed to allocate {} MiB of backing memory", backing_size >> 20);
+            return false;
+        }
+        shards.push_back(Shard{handle, 0, backing_size, false});
+        // Allocate a virtual memory for the backing file map as placeholder
+        backing_base = static_cast<u8*>(pfn_VirtualAlloc2(process, nullptr, backing_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+        if (!backing_base) {
+            Release();
+            LOG_CRITICAL(HW_Memory, "Failed to reserve {} MiB of virtual memory", backing_size >> 20);
+            return false;
+        }
+        // Map backing placeholder
+        void* const ret = pfn_MapViewOfFile3(handle, process, backing_base, 0, backing_size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+        if (ret != backing_base) {
+            Release();
+            LOG_CRITICAL(HW_Memory, "Failed to map {} MiB of virtual memory", backing_size >> 20);
+            return false;
+        }
+        shards.front().mapped = true;
+        return true;
+    }
+
+    /// FRITCHII_HOSTMEM_SHARD_MIB: the guest memory as one section per shard_bytes, their backing
+    /// views side by side in one range. False (logged) on any failure; the caller releases what
+    /// was made and makes one section instead.
+    bool InitShardedBacking() {
+        const size_t count = (backing_size + shard_bytes - 1) / shard_bytes;
+        if (!reserved) {
+            // SEC_COMMIT charges each section to the commit limit as it is made. One private commit
+            // of the whole backing grows a system-managed page file first (one of a section's size
+            // is not enough for all of them).
+            if (void* const probe = VirtualAlloc(nullptr, backing_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                VirtualFree(probe, 0, MEM_RELEASE);
+            }
+        }
+        shards.reserve(count);
+        for (size_t index = 0; index < count; ++index) {
+            const size_t offset = index * shard_bytes;
+            const size_t size = (std::min)(shard_bytes, backing_size - offset);
+            HANDLE handle = pfn_CreateFileMapping2(INVALID_HANDLE_VALUE, nullptr, FILE_MAP_WRITE | FILE_MAP_READ, PAGE_READWRITE, reserved ? SEC_RESERVE : SEC_COMMIT, size, nullptr, nullptr, 0);
+            if (!handle) {
+                LOG_WARNING(HW_Memory, "FRITCHII_HOSTMEM_SHARD_MIB: section {} of {} ({} MiB) not made, error {}",
+                            index + 1, count, size >> 20, GetLastError());
+                return false;
+            }
+            shards.push_back(Shard{handle, offset, size, false});
+        }
+        backing_base = static_cast<u8*>(pfn_VirtualAlloc2(process, nullptr, backing_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+        if (!backing_base) {
+            LOG_WARNING(HW_Memory, "FRITCHII_HOSTMEM_SHARD_MIB: {} MiB of virtual memory not reserved, error {}",
+                        backing_size >> 20, GetLastError());
+            return false;
+        }
+        // One placeholder per section: split the range at each boundary from the front.
+        for (size_t index = 0; index + 1 < count; ++index) {
+            if (!VirtualFreeEx(process, backing_base + shards[index].offset, shards[index].size,
+                               MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                LOG_WARNING(HW_Memory, "FRITCHII_HOSTMEM_SHARD_MIB: backing placeholder {} not split, error {}",
+                            index + 1, GetLastError());
+                return false;
+            }
+        }
+        for (Shard& shard : shards) {
+            void* const ret = pfn_MapViewOfFile3(shard.handle, process, backing_base + shard.offset, 0, shard.size,
+                                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+            if (ret != backing_base + shard.offset) {
+                LOG_WARNING(HW_Memory, "FRITCHII_HOSTMEM_SHARD_MIB: backing view at {:#x} not mapped, error {}",
+                            shard.offset, GetLastError());
+                return false;
+            }
+            shard.mapped = true;
+        }
+        LOG_INFO(HW_Memory,
+                 "FRITCHII_HOSTMEM_SHARD_MIB={}: guest memory in {} sections of {} MiB (last {} MiB), "
+                 "{} MiB in all; a guest map gets one view per section it touches",
+                 shard_bytes >> 20, count, shard_bytes >> 20, shards.back().size >> 20,
+                 backing_size >> 20);
+        return true;
+    }
+
+    /// The end of the section holding backing offset `offset` (backing_size with one section).
+    size_t ShardEnd(size_t offset) const {
+        if (shard_bytes == 0) {
+            return backing_size;
+        }
+        return (std::min)((offset / shard_bytes + 1) * shard_bytes, backing_size);
+    }
+
     ~Impl() {
         Release();
     }
 
-    /// EDEN_NX2_SEC_RESERVE: commits [offset, end) of the section through the backing view.
-    bool CommitBacking(size_t offset, size_t end) {
+    /// EDEN_NX2_SEC_RESERVE: commits [offset, end) of the section through the backing view, one
+    /// call per section (a commit cannot span two views). Returns how far it committed: `end` when
+    /// all of it, less when a section's commit was refused (logged).
+    size_t CommitBacking(size_t offset, size_t end) {
         end = (std::min)(end, backing_size);
-        if (offset >= end) {
-            return true;
+        while (offset < end) {
+            const size_t piece_end = (std::min)(ShardEnd(offset), end);
+            if (!Common::CommitPagesWaiting(backing_base + offset, piece_end - offset)) {
+                LOG_CRITICAL(HW_Memory,
+                             "EDEN_NX2_SEC_RESERVE: committing {:#x} bytes of guest memory at {:#x} "
+                             "failed, error {}",
+                             piece_end - offset, offset, GetLastError());
+                return offset;
+            }
+            offset = piece_end;
         }
-        if (!Common::CommitPagesWaiting(backing_base + offset, end - offset)) {
-            LOG_CRITICAL(HW_Memory,
-                         "EDEN_NX2_SEC_RESERVE: committing {:#x} bytes of guest memory at {:#x} "
-                         "failed, error {}",
-                         end - offset, offset, GetLastError());
-            return false;
-        }
-        return true;
+        return end;
     }
 
     void* Allocate(size_t size) {
@@ -391,9 +531,26 @@ public:
             ++map_stats.map_splits;
         }
         ASSERT(placeholders.find({virtual_offset, virtual_offset + length}) == placeholders.end());
-        TrackPlaceholder(virtual_offset, host_offset, length);
-
-        MapView(virtual_offset, host_offset, length);
+        // FRITCHII_HOSTMEM_SHARD_MIB: one view per section the range touches (one piece, the old
+        // call, with one section). Each piece but the last is split off the front first.
+        size_t piece_virtual = virtual_offset;
+        size_t piece_host = host_offset;
+        size_t left = length;
+        while (left > 0) {
+            if (piece_host >= backing_size) {
+                LOG_CRITICAL(HW_Memory, "Map past the guest memory: backing offset {:#x}", piece_host);
+                break;
+            }
+            const size_t piece = (std::min)(left, ShardEnd(piece_host) - piece_host);
+            if (piece < left) {
+                Split(piece_virtual, piece);
+            }
+            TrackPlaceholder(piece_virtual, piece_host, piece);
+            MapView(piece_virtual, piece_host, piece);
+            piece_virtual += piece;
+            piece_host += piece;
+            left -= piece;
+        }
         map_stats.map_ns += Common::Nx2Hitch::NowNs() - begin_ns;
         MaybeReportMapStats();
     }
@@ -637,6 +794,7 @@ public:
     u8* backing_base{};
     u8* virtual_base{};
     bool reserved{}; ///< EDEN_NX2_SEC_RESERVE: the section was created with SEC_RESERVE
+    size_t shard_bytes{}; ///< FRITCHII_HOSTMEM_SHARD_MIB: bytes per section, 0 for one section
 
 private:
     /// Release all resources in the object
@@ -657,18 +815,46 @@ private:
             if (!VirtualFree(virtual_base, 0, MEM_RELEASE)) {
                 LOG_CRITICAL(HW_Memory, "Failed to free virtual memory");
             }
+            virtual_base = nullptr;
         }
         if (backing_base) {
-            if (!pfn_UnmapViewOfFile2(process, backing_base, MEM_PRESERVE_PLACEHOLDER)) {
-                LOG_CRITICAL(HW_Memory, "Failed to unmap backing memory placeholder");
+            for (Shard& shard : shards) {
+                if (shard.mapped && !pfn_UnmapViewOfFile2(process, backing_base + shard.offset,
+                                                          MEM_PRESERVE_PLACEHOLDER)) {
+                    LOG_CRITICAL(HW_Memory, "Failed to unmap backing memory placeholder");
+                }
+                shard.mapped = false;
             }
-            if (!VirtualFreeEx(process, backing_base, 0, MEM_RELEASE)) {
+            // Several sections: the backing range is one placeholder per section (fewer when the
+            // split stopped part way). Join them into one (MEM_COALESCE_PLACEHOLDERS only joins)
+            // and free it; when the join fails, free them one by one.
+            const bool joined = shards.size() <= 1 ||
+                                VirtualFreeEx(process, backing_base, backing_size,
+                                              MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+            if (!joined) {
+                for (size_t offset = 0; offset < backing_size;) {
+                    MEMORY_BASIC_INFORMATION info{};
+                    if (VirtualQuery(backing_base + offset, &info, sizeof(info)) != sizeof(info) ||
+                        info.RegionSize == 0) {
+                        break;
+                    }
+                    const size_t next = static_cast<size_t>(static_cast<u8*>(info.BaseAddress) -
+                                                            backing_base) +
+                                        info.RegionSize;
+                    VirtualFreeEx(process, info.BaseAddress, 0, MEM_RELEASE);
+                    offset = next;
+                }
+            } else if (!VirtualFreeEx(process, backing_base, 0, MEM_RELEASE)) {
                 LOG_CRITICAL(HW_Memory, "Failed to free backing memory");
             }
+            backing_base = nullptr;
         }
-        if (!CloseHandle(backing_handle)) {
-            LOG_CRITICAL(HW_Memory, "Failed to free backing memory file handle");
+        for (Shard& shard : shards) {
+            if (shard.handle && !CloseHandle(shard.handle)) {
+                LOG_CRITICAL(HW_Memory, "Failed to free backing memory file handle");
+            }
         }
+        shards.clear();
     }
 
     /// Unmap one placeholder in the given range (partial unmaps are supported)
@@ -838,10 +1024,14 @@ private:
         kept_protections.clear();
     }
 
+    /// Maps [host_offset, + length), which lies in one section, at virtual_offset.
     void MapView(size_t virtual_offset, size_t host_offset, size_t length) {
         ++map_stats.views_mapped;
-        if (!pfn_MapViewOfFile3(backing_handle, process, virtual_base + virtual_offset, host_offset,
-                                length, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
+        const Shard& shard = shards[shard_bytes == 0 ? 0 : host_offset / shard_bytes];
+        ASSERT(host_offset >= shard.offset && host_offset + length <= shard.offset + shard.size);
+        if (!pfn_MapViewOfFile3(shard.handle, process, virtual_base + virtual_offset,
+                                host_offset - shard.offset, length, MEM_REPLACE_PLACEHOLDER,
+                                PAGE_READWRITE, nullptr, 0)) {
             LOG_CRITICAL(HW_Memory, "Failed to map placeholder");
         }
     }
@@ -882,8 +1072,15 @@ private:
         return false;
     }
 
-    HANDLE process{};        ///< Current process handle
-    HANDLE backing_handle{}; ///< File based backing memory
+    HANDLE process{}; ///< Current process handle
+    /// The guest memory's sections (FRITCHII_HOSTMEM_SHARD_MIB): one with the switch at 0.
+    struct Shard {
+        HANDLE handle;
+        size_t offset;
+        size_t size;
+        bool mapped; ///< Its backing view is mapped at backing_base + offset
+    };
+    std::vector<Shard> shards;
 
     DynamicLibrary kernelbase_dll;
     PFN_CreateFileMapping2 pfn_CreateFileMapping2{};
@@ -1500,19 +1697,40 @@ void HostMemory::HintCold(size_t physical_offset, size_t length,
     if (length == 0 || backing_base == nullptr) {
         return;
     }
-    const auto hint = [length](u8* address) {
+    const auto hint = [](u8* address, size_t bytes) {
 #ifdef _WIN32
         // Unlocking pages that are not locked takes them out of the working set.
-        VirtualUnlock(address, length);
+        VirtualUnlock(address, bytes);
 #elif defined(__linux__) && defined(MADV_PAGEOUT)
-        madvise(address, length, MADV_PAGEOUT);
+        madvise(address, bytes, MADV_PAGEOUT);
 #else
         static_cast<void>(address);
+        static_cast<void>(bytes);
 #endif
     };
-    hint(backing_base + physical_offset);
-    if (virtual_offset && virtual_base != nullptr && *virtual_offset + length <= virtual_size) {
-        hint(virtual_base + *virtual_offset);
+    const bool view = virtual_offset && virtual_base != nullptr && *virtual_offset + length <= virtual_size;
+#ifdef _WIN32
+    // FRITCHII_HOSTMEM_SHARD_MIB: VirtualUnlock refuses a range across two views, so one call per
+    // section (the guest view of the range is split at the same places).
+    if (impl && impl->shard_bytes != 0) {
+        for (size_t done = 0; done < length;) {
+            const size_t offset = physical_offset + done;
+            if (offset >= backing_size) {
+                break;
+            }
+            const size_t piece = (std::min)(length - done, impl->ShardEnd(offset) - offset);
+            hint(backing_base + offset, piece);
+            if (view) {
+                hint(virtual_base + *virtual_offset + done, piece);
+            }
+            done += piece;
+        }
+        return;
+    }
+#endif
+    hint(backing_base + physical_offset, length);
+    if (view) {
+        hint(virtual_base + *virtual_offset, length);
     }
 }
 
@@ -1649,6 +1867,10 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     phase_start = std::chrono::steady_clock::now();
     const size_t count = (std::min)(size_t{entries[0]}, entries.size() - 1);
     const auto backing_begin = reinterpret_cast<uintptr_t>(backing_base);
+    const std::function<size_t(size_t)> shard_end_of =
+        impl && impl->shard_bytes != 0
+            ? std::function<size_t(size_t)>([this](size_t offset) { return impl->ShardEnd(offset); })
+            : std::function<size_t(size_t)>{};
     const auto view_begin = reinterpret_cast<uintptr_t>(impl ? impl->virtual_base : nullptr);
     const size_t view_size = impl ? impl->virtual_size : 0;
     std::vector<uintptr_t> backing_pages;
@@ -1711,8 +1933,12 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
             const uintptr_t run_end = pages[j - 1] + PageAlignment;
             u64 run_us = 0; // the run's calls, without the give-way waits (as before the chunks)
             for (uintptr_t begin = pages[i]; begin < run_end;) {
-                const uintptr_t end =
-                    run_end - begin > chunk_bytes ? begin + chunk_bytes : run_end;
+                uintptr_t end = run_end - begin > chunk_bytes ? begin + chunk_bytes : run_end;
+                // FRITCHII_HOSTMEM_SHARD_MIB: a backing run stops at its section's end (one call
+                // cannot span two views; the unlock would go page by page).
+                if (shard_end_of && begin - backing_begin < backing_size) {
+                    end = (std::min)(end, backing_begin + shard_end_of(begin - backing_begin));
+                }
                 // Give way to a guest map/unmap/protect under way (they share the address space
                 // lock with VirtualUnlock): at most 20 ms per call, so a game that maps nonstop
                 // does not hold the pass.
@@ -1890,9 +2116,13 @@ void HostMemory::Commit(size_t physical_offset, size_t length) {
                (granules[run_end].load(std::memory_order_acquire) & GranuleCommitted) == 0) {
             ++run_end;
         }
-        if (impl->CommitBacking(index << GranuleShift, run_end << GranuleShift)) {
+        // A run refused part way (one call per section) still marks the granules that committed.
+        const size_t committed_end =
+            impl->CommitBacking(index << GranuleShift, run_end << GranuleShift);
+        const size_t committed_run_end = (std::min)(run_end, committed_end >> GranuleShift);
+        if (committed_run_end > index) {
             u64 newly = 0;
-            for (size_t granule = index; granule < run_end; ++granule) {
+            for (size_t granule = index; granule < committed_run_end; ++granule) {
                 if ((granules[granule].fetch_or(GranuleCommitted, std::memory_order_release) &
                      GranuleCommitted) == 0) {
                     ++newly;

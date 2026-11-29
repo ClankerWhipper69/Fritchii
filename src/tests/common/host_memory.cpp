@@ -345,3 +345,96 @@ TEST_CASE("HostMemory: Trim zero pages keeps contents", "[common]") {
     REQUIRE(all(backing + 0x400000, 0));
 }
 #endif
+
+#ifdef _WIN32
+// FRITCHII_HOSTMEM_SHARD_MIB: the guest memory is one section per 256 MiB by default (CI also runs
+// these with 2 and 0). A map, a partial unmap, a protect and a cold hint across the 256 MiB
+// boundary must behave as with one section.
+TEST_CASE("HostMemory: Map across a guest memory section boundary", "[common]") {
+    constexpr size_t Boundary = 256_MiB;
+    constexpr size_t Granule = 64_KiB;
+    constexpr size_t VirtualOffset = 1_GiB;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    REQUIRE(mem.VirtualBasePointer() != nullptr);
+    mem.Map(VirtualOffset, Boundary - 2 * Granule, 4 * Granule, PERMS, HEAP);
+    volatile u8* const view = mem.VirtualBasePointer() + VirtualOffset;
+    u8* const backing = mem.BackingBasePointer() + Boundary - 2 * Granule;
+    for (size_t i = 0; i < 4; ++i) {
+        view[i * Granule] = static_cast<u8>(0x10 + i);
+        view[i * Granule + Granule - 1] = static_cast<u8>(0x20 + i);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        REQUIRE(backing[i * Granule] == 0x10 + i);
+        REQUIRE(backing[i * Granule + Granule - 1] == 0x20 + i);
+    }
+
+    mem.Protect(VirtualOffset, 4 * Granule, Common::MemoryPermission::Read);
+    const auto protection = [&](size_t granule) {
+        MEMORY_BASIC_INFORMATION info{};
+        REQUIRE(VirtualQuery(mem.VirtualBasePointer() + VirtualOffset + granule * Granule, &info,
+                             sizeof(info)) == sizeof(info));
+        return info.Protect;
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        REQUIRE(protection(i) == PAGE_READONLY);
+    }
+    mem.Protect(VirtualOffset, 4 * Granule, PERMS);
+    for (size_t i = 0; i < 4; ++i) {
+        REQUIRE(protection(i) == PAGE_READWRITE);
+    }
+
+    mem.HintCold(Boundary - 2 * Granule, 4 * Granule, VirtualOffset);
+    REQUIRE(view[0] == 0x10);
+    REQUIRE(view[3 * Granule] == 0x13);
+
+    // A partial unmap across the boundary keeps both outer parts mapped and their contents.
+    mem.Unmap(VirtualOffset + Granule, 2 * Granule, HEAP);
+    REQUIRE(view[0] == 0x10);
+    REQUIRE(view[Granule - 1] == 0x20);
+    REQUIRE(view[3 * Granule] == 0x13);
+    REQUIRE(view[4 * Granule - 1] == 0x23);
+    MEMORY_BASIC_INFORMATION gap{};
+    REQUIRE(VirtualQuery(mem.VirtualBasePointer() + VirtualOffset + Granule, &gap, sizeof(gap)) ==
+            sizeof(gap));
+    REQUIRE(gap.State == MEM_RESERVE);
+
+    // Map the middle again, to other pages on both sides of the boundary.
+    mem.Map(VirtualOffset + Granule, Boundary - Granule, 2 * Granule, PERMS, HEAP);
+    view[Granule] = 0x31;
+    view[2 * Granule] = 0x32;
+    REQUIRE(mem.BackingBasePointer()[Boundary - Granule] == 0x31);
+    REQUIRE(mem.BackingBasePointer()[Boundary] == 0x32);
+    mem.Unmap(VirtualOffset, 4 * Granule, HEAP);
+}
+
+TEST_CASE("HostMemory: Many maps across section boundaries", "[common]") {
+    constexpr size_t Granule = 64_KiB;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.VirtualBasePointer() != nullptr);
+    // 64 maps of 1 MiB each that straddle every 2 MiB boundary of the first 128 MiB (every
+    // section boundary with FRITCHII_HOSTMEM_SHARD_MIB=2), written and read back, then unmapped
+    // in a different order than they were mapped.
+    constexpr size_t Count = 64;
+    constexpr size_t Length = 16 * Granule;
+    for (size_t i = 0; i < Count; ++i) {
+        const size_t host = (i + 1) * 2_MiB - Length / 2;
+        const size_t virt = 4_GiB + i * 4_MiB;
+        mem.Map(virt, host, Length, PERMS, HEAP);
+        volatile u8* const view = mem.VirtualBasePointer() + virt;
+        view[0] = static_cast<u8>(i);
+        view[Length - 1] = static_cast<u8>(i + 1);
+    }
+    for (size_t i = 0; i < Count; ++i) {
+        const size_t host = (i + 1) * 2_MiB - Length / 2;
+        REQUIRE(mem.BackingBasePointer()[host] == static_cast<u8>(i));
+        REQUIRE(mem.BackingBasePointer()[host + Length - 1] == static_cast<u8>(i + 1));
+    }
+    for (size_t i = 0; i < Count; i += 2) {
+        mem.Unmap(4_GiB + i * 4_MiB, Length, HEAP);
+    }
+    for (size_t i = 1; i < Count; i += 2) {
+        mem.Unmap(4_GiB + i * 4_MiB, Length, HEAP);
+    }
+}
+#endif
