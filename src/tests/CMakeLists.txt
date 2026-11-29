@@ -244,3 +244,8 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
 endif()
+
+# Test builds (fork): the guest memory tests on their own, run by the Windows workflow with
+# FRITCHII_HOSTMEM_SHARD_MIB at its default (256), 2 and 0.
+add_executable(host_memory_tests common/host_memory.cpp)
+target_link_libraries(host_memory_tests PRIVATE common Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})

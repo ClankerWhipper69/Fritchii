@@ -216,7 +216,7 @@ jobs:
           -DCMAKE_C_COMPILER=C:/LLVM20/bin/clang-cl.exe
           -DCMAKE_CXX_COMPILER=C:/LLVM20/bin/clang-cl.exe
           -DBUILD_TESTING=OFF
-          -DYUZU_TESTS=OFF
+          -DYUZU_TESTS=ON
           -DYUZU_USE_BUNDLED_QT=OFF
           -DYUZU_USE_BUNDLED_SDL3=ON
           -DENABLE_UPDATE_CHECKER=ON
@@ -256,6 +256,28 @@ jobs:
         with:
           path: .sccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      # The guest memory tests (src/tests/common/host_memory.cpp) on this Windows runner, with
+      # FRITCHII_HOSTMEM_SHARD_MIB at its default (256 MiB sections), at 2 (a section boundary every
+      # 2 MiB) and at 0 (one section, as v6.5). YUZU_TESTS=ON only adds the test targets; the
+      # emulator is built as before. The test program is not packaged.
+      - name: Test guest memory sections
+        shell: pwsh
+        env:
+          FRITCHII_SHADER_STAMP_ANY: '1'
+        run: |
+          cmake --build build/release --target host_memory_tests --parallel
+          $exe = Get-ChildItem -Recurse build/release -Filter host_memory_tests.exe | Select-Object -First 1
+          if (-not $exe) { throw "host_memory_tests.exe was not produced" }
+          foreach ($mib in @('', '2', '0')) {
+            if ($mib -eq '') { Remove-Item Env:FRITCHII_HOSTMEM_SHARD_MIB -ErrorAction SilentlyContinue }
+            else { $env:FRITCHII_HOSTMEM_SHARD_MIB = $mib }
+            Write-Host "=== FRITCHII_HOSTMEM_SHARD_MIB=$(if ($mib -eq '') { 'unset (256)' } else { $mib })"
+            & $exe.FullName "[common]" --reporter compact
+            if ($LASTEXITCODE -ne 0) { throw "host_memory_tests failed with FRITCHII_HOSTMEM_SHARD_MIB=$mib" }
+          }
+          Remove-Item Env:FRITCHII_HOSTMEM_SHARD_MIB -ErrorAction SilentlyContinue
+          Get-ChildItem build/release/bin -Filter 'host_memory_tests*' | Remove-Item -Force
 
       - name: Package Windows binary
         shell: pwsh
